@@ -16,6 +16,28 @@ export const isoDate = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pa
 export const safeName = (s) => String(s || '').trim().replace(/[\\/:*?"<>|\r\n\t]/g, '_').slice(0, 60) || '未命名地點';
 export const mb = (n) => (n / 1048576).toFixed(n > 1048576 * 100 ? 0 : 1) + ' MB';
 
+// ---------- 照片在手機內的儲存格式 ----------
+// iPhone Safari 存在 IndexedDB 的 Blob 會無故遺失（"The object can not be found here"），
+// 所以改存成 ArrayBuffer（資料直接存在資料庫內），讀出時再包回 Blob。
+export function readBuffer(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error || new Error('讀取失敗'));
+    r.readAsArrayBuffer(blob);
+  });
+}
+export async function toStored(blob) {
+  if (!blob || !(blob instanceof Blob)) return blob || null;
+  return { buf: await readBuffer(blob), type: blob.type || 'image/jpeg' };
+}
+export function asBlob(x) {
+  if (!x) return null;
+  if (x instanceof Blob) return x; // 舊格式
+  if (x.buf) return new Blob([x.buf], { type: x.type || 'image/jpeg' });
+  return null;
+}
+
 export function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();

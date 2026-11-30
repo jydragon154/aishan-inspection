@@ -22,6 +22,7 @@ export async function mockPutChunk(url, chunk, start, total, timeoutMs = 25000) 
     mockStats.failed++;
     throw Object.assign(new Error('上傳中斷'), { net: true });
   }
+  if (failMode() === 'busy' && chunkCalls % 3 === 0) { mockStats.failed++; return { status: 503 }; }
   const u = uploads.get(url);
   if (!u) return { status: 404 };
   if (start !== u.received) return { status: 400 };

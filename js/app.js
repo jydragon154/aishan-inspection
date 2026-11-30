@@ -2,7 +2,7 @@ import { db } from './db.js';
 import {
   DEFAULT_BOARD, drawOverlay, renderComposite, canvasToBlob, fmtDate, fmtDateCompact, itemText,
 } from './render.js';
-import { $, store, uid, esc, isoDate, safeName, mb, toast, dialog, choose, blobToBase64 } from './util.js';
+import { $, store, uid, esc, isoDate, safeName, mb, toast, dialog, choose, blobToBase64, toStored, asBlob } from './util.js';
 import { api, cloudOn, session, setSession, isNetErr } from './api.js';
 import {
   syncNow, onSync, syncState, uploadPaused, syncProjects, removeProjectLocal, fetchRemotePhotos, fetchFile, loadThumbs,
@@ -18,7 +18,7 @@ const MODE_HINTS = {
 };
 const PHASES = ['施工前', '施工中', '施工後'];
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
-const APP_VERSION = 'v0.6'; // 發佈新版時與 sw.js 的 CACHE 一起更新
+const APP_VERSION = 'v0.7'; // 發佈新版時與 sw.js 的 CACHE 一起更新
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
 const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const state = { manage: false, showArchived: false, urls: [], view: '' };
@@ -65,13 +65,15 @@ async function updateBanner() {
   const el = $('#syncBanner');
   if (!el) return;
   const all = await db.getAll('photos');
-  const pending = all.filter((p) => p.status !== 'uploaded');
+  const lost = all.filter((p) => p.lost).length;
+  const pending = all.filter((p) => p.status !== 'uploaded' && !p.lost);
   const errors = pending.filter((p) => p.status === 'error').length;
   const n = pending.length;
-  if (!n) { el.hidden = true; return; }
+  if (!n && !lost) { el.hidden = true; return; }
   let txt;
   let cls = '';
-  if (!cloudOn()) txt = `尚未上傳 ${n} 張（尚未設定雲端）`;
+  if (!n) { txt = `${lost} 張照片檔已遺失，請點開該照片刪除後重拍`; cls = 'paused'; }
+  else if (!cloudOn()) txt = `尚未上傳 ${n} 張（尚未設定雲端）`;
   else if (uploadPaused()) { txt = `尚未上傳 ${n} 張（已暫停上傳）`; cls = 'paused'; }
   else if (syncState.running) txt = `上傳中${syncState.pct != null ? ` ${syncState.pct}%` : ''}⋯ 剩 ${n} 張，請勿關閉 App`;
   else if (!online()) txt = `尚未上傳 ${n} 張（離線中，連上網路後自動上傳）`;
@@ -81,6 +83,7 @@ async function updateBanner() {
   }
   else if (errors) { txt = `尚未上傳 ${n} 張（${errors} 張上傳失敗，稍後自動重試）`; cls = 'paused'; }
   else txt = `尚未上傳 ${n} 張`;
+  if (n && lost) txt += `；另有 ${lost} 張照片檔已遺失需重拍`;
   el.className = 'banner ' + cls;
   el.textContent = txt;
   el.hidden = false;
@@ -272,12 +275,12 @@ async function viewProjects(fresh = false) {
 
 // ---------- 專案頁 ----------
 const fromLocal = (p) => ({
-  id: p.id, local: p, name: photoName(p), origName: photoName(p, 'original'), status: p.status, thumb: p.thumb,
+  id: p.id, local: p, name: photoName(p), origName: photoName(p, 'original'), status: p.status, thumb: asBlob(p.thumb),
   mode: p.mode, location: p.location, item: p.item, phase: p.phase, note: p.note, dateText: p.dateText,
   author: p.author, authorName: p.authorName || p.author, shotAt: p.shotAt, createdAt: p.createdAt, error: p.error,
 });
 const fromRemote = (r) => ({
-  id: r.id, remote: r, name: r.name, origName: r.origName, status: 'uploaded', thumb: r.thumb, mode: r.mode,
+  id: r.id, remote: r, name: r.name, origName: r.origName, status: 'uploaded', thumb: asBlob(r.thumb), mode: r.mode,
   location: r.location, item: r.item, phase: r.phase, note: r.note, dateText: fmtDate(new Date(r.shotAt)),
   author: r.author, authorName: r.authorName, shotAt: r.shotAt, createdAt: r.shotAt,
 });
@@ -566,9 +569,10 @@ async function openEditor(projectId, file, mode) {
         status: 'pending',
         author: me().email,
         authorName: me().name,
-        composite,
-        original,
-        thumb,
+        // 存成 ArrayBuffer：iPhone 存 Blob 會無故遺失
+        composite: await toStored(composite),
+        original: await toStored(original),
+        thumb: await toStored(thumb),
       });
       // 最近使用的地點、項目
       const fresh = await db.get('projects', projectId);
@@ -706,7 +710,7 @@ function openViewer(it) {
   const urls = [];
   const u = (b) => { const x = URL.createObjectURL(b); urls.push(x); return x; };
   const lp = it.local;
-  const localMain = lp ? lp.composite || lp.original : null;
+  const localMain = lp ? asBlob(lp.composite) || asBlob(lp.original) : null;
   const hasOrig = it.mode !== 'none';
   const mine = !cloudOn() || it.author === me().email;
   const canDelete = mine || me().admin;
@@ -747,7 +751,7 @@ function openViewer(it) {
   // 手機裡沒有大圖時，從雲端抓
   async function getBlob(kind) {
     if (kind === 'main' && localMain) return localMain;
-    if (kind === 'original' && lp?.original) return lp.original;
+    if (kind === 'original' && lp?.original) return asBlob(lp.original);
     if (!cloudOn() || it.status !== 'uploaded') throw new Error('手機內沒有這個檔案');
     if (!online()) throw new Error('需要網路才能取得雲端檔案');
     return fetchFile(it.id, kind);

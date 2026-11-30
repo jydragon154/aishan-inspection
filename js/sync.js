@@ -1,7 +1,9 @@
 // 上傳佇列與雲端同步
 import { db } from './db.js';
 import { api, cloudOn, session, isNetErr } from './api.js';
-import { store, blobToBase64, base64ToBlob } from './util.js';
+import { store, blobToBase64, base64ToBlob, toStored, asBlob } from './util.js';
+
+export const LOST_MSG = '手機內的照片檔已遺失（iPhone 系統問題），無法上傳。請刪除這筆紀錄後重拍。';
 
 const listeners = new Set();
 export const onSync = (fn) => listeners.add(fn);
@@ -59,7 +61,7 @@ export async function syncNow() {
   try {
     for (;;) {
       const list = (await db.getAll('photos'))
-        .filter((p) => p.status !== 'uploaded' && !failed.has(p.id))
+        .filter((p) => p.status !== 'uploaded' && !p.lost && !failed.has(p.id))
         .sort((a, b) => a.createdAt - b.createdAt);
       if (!list.length) break;
       holdWake(); // 不等待：部分 iOS 版本在這裡不會回應
@@ -151,7 +153,14 @@ async function pushChunks(p, kind, blob, onBytes) {
     const tries = first ? 2 : 3;
     let res;
     for (let attempt = 0; ; attempt++) {
-      try { res = await putChunk(s.url, chunk, s.offset, blob.size, first ? 25000 : 60000); break; }
+      try {
+        res = await putChunk(s.url, chunk, s.offset, blob.size, first ? 25000 : 60000);
+        // Google 暫時忙碌（5xx、429）：當成網路問題重試，不放棄通道
+        if (res.status >= 500 || res.status === 429) {
+          throw Object.assign(new Error(`Google 暫時忙碌（HTTP ${res.status}）`), { net: true });
+        }
+        break;
+      }
       catch (e) {
         log(`${kind} 第 ${Math.floor(s.offset / CHUNK) + 1} 段失敗（${e.message}）`);
         if (e.readFail || attempt >= tries - 1) throw e;
@@ -186,10 +195,28 @@ const meta = (p) => ({
 });
 
 async function uploadOne(p) {
+  // 舊版存成 Blob 的照片：先轉成 ArrayBuffer 存回；iPhone 上讀不到代表檔案已遺失
+  let converted = false;
+  for (const k of ['thumb', 'composite', 'original']) {
+    if (p[k] instanceof Blob) {
+      try { p[k] = await toStored(p[k]); converted = true; }
+      catch { p.lost = true; }
+    }
+  }
+  if (p.lost) {
+    p.status = 'error';
+    p.error = LOST_MSG;
+    await db.put('photos', p);
+    log(`✗ ${p.name || p.baseName} 照片檔已遺失，需重拍`);
+    emit({ photo: p });
+    return;
+  }
+  if (converted) await db.put('photos', p);
+
   // 上傳順序：先縮圖、加註照片（小，同事很快看得到），最後原圖
-  const parts = [['thumb', p.thumb]];
-  if (p.mode === 'none') parts.push(['main', p.original]);
-  else parts.push(['main', p.composite], ['original', p.original]);
+  const parts = [['thumb', asBlob(p.thumb)]];
+  if (p.mode === 'none') parts.push(['main', asBlob(p.original)]);
+  else parts.push(['main', asBlob(p.composite)], ['original', asBlob(p.original)]);
   for (const [, b] of parts) if (!b) throw new Error('手機內找不到檔案');
   p.sent = p.sent || {};
   p.up = p.up || {};
@@ -370,7 +397,7 @@ export async function loadThumbs(ids, onThumb) {
       try {
         const blob = await fetchFile(id, 'thumb');
         const rec = await db.get('remote', id);
-        if (rec) { rec.thumb = blob; await db.put('remote', rec); }
+        if (rec) { rec.thumb = await toStored(blob); await db.put('remote', rec); }
         onThumb(id, blob);
       } catch (e) {
         if (isNetErr(e)) return;
