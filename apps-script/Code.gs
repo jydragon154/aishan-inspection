@@ -387,11 +387,9 @@ ACTIONS.uploadFile = function (req, me) {
   return recordFile_(t.row, t.col, file.getId());
 };
 
-// 新方式：向 Drive 申請「可續傳上傳通道」，手機把檔案分段直接傳到 Drive
-ACTIONS.startUpload = function (req, me) {
-  const t = uploadTarget_(req, me);
-  if (t.existing) return { fileId: t.existing };
-  const size = Number(req.size);
+// 向 Drive 申請「可續傳上傳通道」，手機把檔案分段直接傳到 Drive
+function createSession_(t, size, origin) {
+  size = Number(size);
   if (!(size > 0)) fail_('檔案大小錯誤');
   const headers = {
     Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
@@ -399,7 +397,7 @@ ACTIONS.startUpload = function (req, me) {
     'X-Upload-Content-Length': String(size),
   };
   // 帶上 App 的網域，Drive 才允許手機瀏覽器直接上傳
-  if (/^https?:\/\/[\w.-]+(:\d+)?$/.test(String(req.origin || ''))) headers.Origin = req.origin;
+  if (/^https?:\/\/[\w.-]+(:\d+)?$/.test(String(origin || ''))) headers.Origin = origin;
   const res = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id', {
     method: 'post',
     contentType: 'application/json; charset=UTF-8',
@@ -411,7 +409,39 @@ ACTIONS.startUpload = function (req, me) {
   const h = res.getAllHeaders();
   const url = h.Location || h.location;
   if (!url) fail_('無法建立上傳通道');
-  return { url: url };
+  return url;
+}
+
+ACTIONS.startUpload = function (req, me) {
+  const t = uploadTarget_(req, me);
+  if (t.existing) return { fileId: t.existing };
+  return { url: createSession_(t, req.size, req.origin) };
+};
+
+// 一次完成「發流水號 + 申請所有檔案的上傳通道」，減少來回次數
+ACTIONS.prepare = function (req, me) {
+  const reg = ACTIONS.register(req, me);
+  const uploads = {};
+  (req.kinds || []).forEach(function (k) {
+    try {
+      const t = uploadTarget_({ clientId: req.clientId, kind: k.kind }, me);
+      if (t.existing) uploads[k.kind] = { fileId: t.existing };
+      else if (req.direct) uploads[k.kind] = { url: createSession_(t, k.size, req.origin) };
+      else uploads[k.kind] = {};
+    } catch (e) {
+      uploads[k.kind] = { error: e.message }; // 這個檔案改用舊方式上傳
+    }
+  });
+  return { seq: reg.seq, name: reg.name, origName: reg.origName, uploads: uploads };
+};
+
+// 一次登記所有直接上傳完成的檔案
+ACTIONS.complete = function (req, me) {
+  let out = { done: false };
+  Object.keys(req.files || {}).forEach(function (kind) {
+    out = ACTIONS.finishUpload({ clientId: req.clientId, kind: kind, fileId: req.files[kind] }, me);
+  });
+  return out;
 };
 
 // 直接上傳完成後登記檔案；手機讀不到檔案 ID 時依檔名在資料夾中尋找

@@ -17,6 +17,7 @@ const MODE_HINTS = {
 };
 const PHASES = ['施工前', '施工中', '施工後'];
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
+const APP_VERSION = 'v0.5'; // 發佈新版時與 sw.js 的 CACHE 一起更新
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
 const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const state = { manage: false, showArchived: false, urls: [], view: '' };
@@ -840,7 +841,7 @@ async function viewSettings() {
       <div><div>已使用 / 可用</div><span class="muted">${usage}</span></div>
       <div><div>防止系統清除資料<small>未上傳照片存在 App 內，請勿刪除 App 或清除瀏覽器資料</small></div><span class="muted">${persisted ? '已啟用' : '未啟用'}</span></div>
     </div>
-    <p class="muted center">工程小白板 v0.2</p>
+    <p class="muted center">工程小白板 ${APP_VERSION}</p>
   </main>`;
 
   $('#sPause').addEventListener('change', (e) => {
@@ -876,5 +877,18 @@ onSync((d) => {
 route();
 syncNow();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // 新版下載完成後自動重新載入（編輯照片中不打斷）
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded || document.querySelector('.layer')) return;
+    reloaded = true;
+    store.set('justUpdated', true);
+    location.reload();
+  });
   navigator.serviceWorker.register('sw.js').catch((err) => console.warn('SW 註冊失敗', err));
+  if (store.get('justUpdated', false)) {
+    store.del('justUpdated');
+    setTimeout(() => toast(`已更新到 ${APP_VERSION}`), 600);
+  }
 }

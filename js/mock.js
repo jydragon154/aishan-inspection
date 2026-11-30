@@ -7,7 +7,7 @@ const uploads = new Map(); // 直接上傳通道
 // 模擬故障：localStorage['wb:mockFail'] = 'blocked'（直接上傳被擋）｜'flaky'（每 3 段斷一次）｜'old'（後端未更新）
 const failMode = () => localStorage.getItem('wb:mockFail') || '';
 let chunkCalls = 0;
-export const mockStats = { chunks: 0, failed: 0, legacy: 0 };
+export const mockStats = { chunks: 0, failed: 0, legacy: 0, calls: {} };
 
 export async function mockPutChunk(url, chunk, start, total) {
   await new Promise((r) => setTimeout(r, 30));
@@ -36,6 +36,7 @@ const safe = (s) => String(s || '').trim().replace(/[\\/:*?"<>|\r\n\t]/g, '_').s
 const user = (email) => ({ email, name: email.split('@')[0], admin: email.startsWith('admin') });
 
 export function handle(req) {
+  mockStats.calls[req.action] = (mockStats.calls[req.action] || 0) + 1;
   try {
     if (req.action === 'login') {
       const email = String(req.email || '').trim().toLowerCase();
@@ -106,6 +107,25 @@ const A = {
     p.files[req.kind] = true;
     if (p.files.main && p.files.thumb && (p.mode === 'none' || p.files.original)) p.status = 'ok';
     return { done: p.status === 'ok' };
+  },
+  prepare: (req, me) => {
+    if (failMode() === 'old') return null;
+    const reg = A.register(req, me);
+    if (reg.ok === false) return reg;
+    const uploads = {};
+    for (const k of req.kinds || []) {
+      const r = req.direct ? A.startUpload({ clientId: req.clientId, kind: k.kind, size: k.size }, me) : {};
+      uploads[k.kind] = r.fileId ? { fileId: r.fileId } : r.url ? { url: r.url } : {};
+    }
+    return { ...reg, uploads };
+  },
+  complete: (req, me) => {
+    let out = { done: false };
+    for (const kind of Object.keys(req.files || {})) {
+      out = A.finishUpload({ clientId: req.clientId, kind }, me);
+      if (out.ok === false) return out;
+    }
+    return out;
   },
   startUpload: (req, me) => {
     if (failMode() === 'old') return null; // 模擬尚未更新的後端
