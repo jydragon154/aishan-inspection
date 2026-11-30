@@ -16,13 +16,49 @@ const PHOTO_COLS = ['clientId', '專案ID', '流水號', '地點', '日期', '�
 const C = {};
 PHOTO_COLS.forEach(function (h, i) { C[h] = i; });
 const FILE_COL = { main: '檔案ID', original: '原圖ID', thumb: '縮圖ID' };
+const MODE_LABEL = { board: '白板', time: '僅時間', none: '不加註' };
+const TIME_FORMAT = 'yyyy/MM/dd HH:mm';
+
+// 試算表存中文（白板／僅時間／不加註），也相容舊資料的英文代碼
+function modeKey_(v) {
+  v = String(v || '');
+  for (const k in MODE_LABEL) if (v === k || v === MODE_LABEL[k]) return k;
+  return v;
+}
+
+// 拍攝時間存成日期格式，也相容舊資料的毫秒數字
+function timeMs_(v) {
+  if (v instanceof Date) return v.getTime();
+  return Number(v) || 0;
+}
 
 // ---------- 試算表選單與初始化 ----------
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('工程小白板')
     .addItem('初始化（第一次使用）', 'setup')
     .addItem('替新同事產生邀請碼', 'generateCodes')
+    .addItem('整理舊資料格式（時間、模式改為好讀）', 'tidyOldRows')
     .addToUi();
+}
+
+// 把舊版存的毫秒數字與英文模式，轉成日期與中文
+function tidyOldRows() {
+  const s = sheet_(SHEETS.photos);
+  const n = s.getLastRow();
+  if (n < 2) return;
+  const range = s.getRange(2, 1, n - 1, PHOTO_COLS.length);
+  const v = range.getValues();
+  let count = 0;
+  v.forEach(function (r) {
+    const t = r[C['拍攝時間']];
+    if (t !== '' && !(t instanceof Date)) { r[C['拍攝時間']] = new Date(timeMs_(t)); count++; }
+    const label = MODE_LABEL[modeKey_(r[C['模式']])];
+    if (label && r[C['模式']] !== label) { r[C['模式']] = label; count++; }
+  });
+  range.setValues(v);
+  s.getRange(2, C['拍攝時間'] + 1, n - 1, 1).setNumberFormat(TIME_FORMAT);
+  s.getRange(2, C['建立時間'] + 1, n - 1, 1).setNumberFormat(TIME_FORMAT);
+  try { SpreadsheetApp.getUi().alert('已整理 ' + count + ' 個欄位。'); } catch (e) { /* 從編輯器執行時沒有 UI */ }
 }
 
 function setup() {
@@ -205,7 +241,7 @@ ACTIONS.projects = function (req, me) {
     const pid = r[C['專案ID']];
     if (!stats[pid]) stats[pid] = { count: 0, last: 0 };
     stats[pid].count++;
-    stats[pid].last = Math.max(stats[pid].last, Number(r[C['拍攝時間']]) || 0);
+    stats[pid].last = Math.max(stats[pid].last, timeMs_(r[C['拍攝時間']]));
   }
   return {
     me: { email: me.email, name: me.name, admin: me.admin },
@@ -302,7 +338,7 @@ ACTIONS.register = function (req, me) {
     row[C['流水號']] = seq;
     row[C['地點']] = String(req.location || '');
     row[C['日期']] = "'" + date;
-    row[C['模式']] = req.mode;
+    row[C['模式']] = MODE_LABEL[req.mode] || req.mode;
     row[C['施作項目']] = String(req.item || '');
     row[C['階段']] = String(req.phase || '');
     row[C['備註']] = String(req.note || '');
@@ -311,8 +347,11 @@ ACTIONS.register = function (req, me) {
     row[C['原圖檔名']] = origName;
     row[C['建立時間']] = new Date();
     row[C['狀態']] = 'uploading';
-    row[C['拍攝時間']] = Number(req.shotAt) || Date.now();
+    row[C['拍攝時間']] = new Date(Number(req.shotAt) || Date.now());
     s.appendRow(row);
+    const last = s.getLastRow();
+    s.getRange(last, C['建立時間'] + 1).setNumberFormat(TIME_FORMAT);
+    s.getRange(last, C['拍攝時間'] + 1).setNumberFormat(TIME_FORMAT);
     return { seq: seq, name: name, origName: origName };
   });
 };
@@ -332,7 +371,7 @@ ACTIONS.uploadFile = function (req, me) {
   const file = folder.createFile(Utilities.newBlob(Utilities.base64Decode(req.data), 'image/jpeg', name));
   setPhotoCell_(row, col, file.getId());
   const r2 = readPhoto_(row);
-  const done = r2[C['檔案ID']] && r2[C['縮圖ID']] && (r2[C['模式']] === 'none' || r2[C['原圖ID']]);
+  const done = r2[C['檔案ID']] && r2[C['縮圖ID']] && (modeKey_(r2[C['模式']]) === 'none' || r2[C['原圖ID']]);
   if (done) setPhotoCell_(row, '狀態', 'ok');
   return { id: file.getId(), done: !!done };
 };
@@ -347,9 +386,9 @@ ACTIONS.photos = function (req) {
     const author = r[C['拍攝者']];
     out.push({
       id: String(r[C['clientId']]), seq: Number(r[C['流水號']]), name: r[C['檔名']], origName: r[C['原圖檔名']],
-      location: String(r[C['地點']]), mode: r[C['模式']], item: String(r[C['施作項目']]), phase: String(r[C['階段']]),
+      location: String(r[C['地點']]), mode: modeKey_(r[C['模式']]), item: String(r[C['施作項目']]), phase: String(r[C['階段']]),
       note: String(r[C['備註']]), author: author, authorName: users[author] ? users[author].name : author,
-      shotAt: Number(r[C['拍攝時間']]) || 0,
+      shotAt: timeMs_(r[C['拍攝時間']]),
     });
   }
   return { photos: out };
