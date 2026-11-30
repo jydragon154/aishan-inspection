@@ -6,6 +6,7 @@ import { $, store, uid, esc, isoDate, safeName, mb, toast, dialog, choose, blobT
 import { api, cloudOn, session, setSession, isNetErr } from './api.js';
 import {
   syncNow, onSync, syncState, uploadPaused, syncProjects, removeProjectLocal, fetchRemotePhotos, fetchFile, loadThumbs,
+  uploadLog, clearUploadLog,
 } from './sync.js';
 
 const app = $('#app');
@@ -17,7 +18,7 @@ const MODE_HINTS = {
 };
 const PHASES = ['施工前', '施工中', '施工後'];
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
-const APP_VERSION = 'v0.5'; // 發佈新版時與 sw.js 的 CACHE 一起更新
+const APP_VERSION = 'v0.6'; // 發佈新版時與 sw.js 的 CACHE 一起更新
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
 const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const state = { manage: false, showArchived: false, urls: [], view: '' };
@@ -841,7 +842,13 @@ async function viewSettings() {
       <div><div>已使用 / 可用</div><span class="muted">${usage}</span></div>
       <div><div>防止系統清除資料<small>未上傳照片存在 App 內，請勿刪除 App 或清除瀏覽器資料</small></div><span class="muted">${persisted ? '已啟用' : '未啟用'}</span></div>
     </div>
-    <p class="muted center">工程小白板 ${APP_VERSION}</p>
+    ${cloudOn() ? `
+    <p class="group-title">上傳紀錄（有問題時截圖給管理者）</p>
+    <div class="group">
+      <div class="log">${esc([...uploadLog()].reverse().join('\n')) || '（尚無紀錄）'}</div>
+      <div><button class="link" data-act="copyLog">複製紀錄</button><button class="link" data-act="clearLog">清除</button></div>
+    </div>` : ''}
+    <p class="muted center">工程小白板 ${APP_VERSION}<br><small>${esc((navigator.userAgent.match(/(iPhone OS|Android|CPU OS) [\d_.]+/) || [''])[0].replace(/_/g, '.'))}</small></p>
   </main>`;
 
   $('#sPause').addEventListener('change', (e) => {
@@ -853,6 +860,11 @@ async function viewSettings() {
     if (go) { location.hash = go.dataset.go; return; }
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'syncNow') { syncNow(); toast('開始上傳'); }
+    if (act === 'copyLog') {
+      const text = `工程小白板 ${APP_VERSION}\n${navigator.userAgent}\n${uploadLog().join('\n')}`;
+      try { await navigator.clipboard.writeText(text); toast('已複製，可貼到 LINE 傳給管理者'); } catch { toast('無法複製，請改用截圖'); }
+    }
+    if (act === 'clearLog') { clearUploadLog(); viewSettings(); }
     if (act === 'logout') {
       const msg = pending ? `手機內還有 ${pending} 張尚未上傳，要等你再次登入後才會上傳。` : '登出後需要邀請碼才能再登入。';
       if (await dialog({ title: '登出？', message: msg, okText: '登出', danger: true })) {

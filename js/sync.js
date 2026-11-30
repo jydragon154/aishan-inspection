@@ -10,6 +10,14 @@ const emit = (detail = {}) => listeners.forEach((fn) => fn(detail));
 export const syncState = { running: false, offline: false, pct: null, retryAt: 0 };
 export const uploadPaused = () => store.get('uploadPaused', false);
 
+// ---------- 上傳紀錄（設定頁可查看，方便遠端判斷問題） ----------
+export const uploadLog = () => store.get('uploadLog', []);
+export const clearUploadLog = () => store.del('uploadLog');
+function log(msg) {
+  const t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  store.set('uploadLog', [...uploadLog(), `${t} ${msg}`].slice(-60));
+}
+
 const CHUNK = 1024 * 1024; // 每段 1 MB（Drive 規定須為 256 KB 的倍數）
 const BACKOFF = [5, 15, 30, 60, 120, 300]; // 斷線後重試間隔（秒）
 let retryN = 0;
@@ -54,14 +62,17 @@ export async function syncNow() {
         .filter((p) => p.status !== 'uploaded' && !failed.has(p.id))
         .sort((a, b) => a.createdAt - b.createdAt);
       if (!list.length) break;
-      await holdWake();
+      holdWake(); // 不等待：部分 iOS 版本在這裡不會回應
       const p = list[0];
       if (uploadPaused() || !session()) break;
+      log(`開始上傳 ${p.name || p.baseName}（剩 ${list.length} 張）`);
       try {
         await uploadOne(p);
+        log(`✓ 完成 ${p.name}`);
         syncState.offline = false;
         retryN = 0;
       } catch (e) {
+        log(`✗ ${e.message}${isNetErr(e) ? '（網路）' : ''}`);
         if (isNetErr(e)) { offline = true; break; }
         if (e.code === 'AUTH') { emit({ auth: true }); break; }
         failed.add(p.id);
@@ -93,20 +104,32 @@ function directFailed() {
 function directWorked() { store.set('directFails', 0); }
 const isUnknown = (e) => String(e?.message).includes('未知的操作'); // 後端尚未更新
 
-async function putChunk(url, chunk, start, total) {
+// iPhone / iPad（含偽裝成 Mac 的 iPad）
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+
+// 先把這一段讀進記憶體：Safari 直接用存在 IndexedDB 的檔案當上傳內容時，常會卡住或失敗
+function readChunk(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(Object.assign(new Error('讀取手機內照片失敗'), { readFail: true }));
+    r.readAsArrayBuffer(blob);
+  });
+}
+
+async function putChunk(url, chunk, start, total, timeoutMs) {
+  const body = await readChunk(chunk);
   if (String(url).startsWith('mock-upload:')) {
     const { mockPutChunk } = await import('./mock.js');
-    return mockPutChunk(url, chunk, start, total);
+    return mockPutChunk(url, new Blob([body], { type: 'image/jpeg' }), start, total, timeoutMs);
   }
+  const headers = { 'Content-Range': `bytes ${start}-${start + chunk.size - 1}/${total}` };
+  // Safari 會把「續傳中」的 308 回應當成轉址而出錯；請 Google 改回 200
+  if (IS_IOS) headers['X-GUploader-No-308'] = 'yes';
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 90000);
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      method: 'PUT',
-      body: chunk,
-      headers: { 'Content-Range': `bytes ${start}-${start + chunk.size - 1}/${total}` },
-      signal: ctl.signal,
-    });
+    const res = await fetch(url, { method: 'PUT', body, headers, signal: ctl.signal });
     let json = null;
     if (res.status === 200 || res.status === 201) { try { json = await res.json(); } catch { /* 讀不到也沒關係 */ } }
     return { status: res.status, json };
@@ -122,20 +145,27 @@ async function pushChunks(p, kind, blob, onBytes) {
   const s = p.up[kind];
   while (s.offset < blob.size) {
     const chunk = blob.slice(s.offset, Math.min(s.offset + CHUNK, blob.size));
+    const last = s.offset + chunk.size >= blob.size;
+    // 檔案第一段：25 秒沒回應、試 2 次就放棄（交給舊方式）；之後每段 60 秒、試 3 次
+    const first = s.offset === 0;
+    const tries = first ? 2 : 3;
     let res;
-    for (let attempt = 0; ; attempt++) { // 每段最多試 3 次
-      try { res = await putChunk(s.url, chunk, s.offset, blob.size); break; }
+    for (let attempt = 0; ; attempt++) {
+      try { res = await putChunk(s.url, chunk, s.offset, blob.size, first ? 25000 : 60000); break; }
       catch (e) {
-        if (attempt >= 2) throw e;
+        log(`${kind} 第 ${Math.floor(s.offset / CHUNK) + 1} 段失敗（${e.message}）`);
+        if (e.readFail || attempt >= tries - 1) throw e;
         await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
       }
     }
-    if (res.status === 308) {
-      s.offset += chunk.size;
+    if (res.status === 308 || ((res.status === 200 || res.status === 201) && !last)) {
+      s.offset += chunk.size; // 收到，還沒傳完（iPhone 會收到 200 而不是 308）
     } else if (res.status === 200 || res.status === 201) {
       s.offset = blob.size;
       s.fileId = res.json?.id || '';
+      log(`${kind} 直傳完成（${Math.round(blob.size / 1024)} KB）`);
     } else {
+      log(`${kind} 被拒絕 HTTP ${res.status}`);
       delete p.up[kind]; // 通道失效，下一輪重新申請
       delete p.prep;
       await db.put('photos', p);
@@ -183,13 +213,15 @@ async function uploadOne(p) {
       });
       Object.assign(p, { seq: r.seq, name: r.name, origName: r.origName });
       p.prep = { created: Date.now() };
+      const how = [];
       for (const [k, b] of parts) {
         const u = r.uploads?.[k];
         if (!u) continue;
-        if (u.fileId) p.sent[k] = true;
-        else if (u.url) p.up[k] = { url: u.url, size: b.size, offset: 0, fileId: '' };
-        else delete p.up[k];
+        if (u.fileId) { p.sent[k] = true; how.push(`${k}:已有`); }
+        else if (u.url) { p.up[k] = { url: u.url, size: b.size, offset: 0, fileId: '' }; how.push(`${k}:直傳`); }
+        else { delete p.up[k]; how.push(`${k}:舊方式${u.error ? `（${u.error}）` : ''}`); }
       }
+      log(`取得編號 ${r.seq}；${how.join('、')}`);
       await db.put('photos', p);
       emit({ photo: p });
     } catch (e) {
@@ -218,12 +250,15 @@ async function uploadOne(p) {
         // 傳到一半斷線：保留進度，下次從斷點續傳（通道失效則下一輪重新申請）
         if (s.offset > 0) throw e;
         // 一開始就失敗：改用舊方式試一次（若真的沒網路，這裡也會失敗並交給重試）
+        log(`${kind} 直傳失敗，改用舊方式`);
         await uploadLegacy(p, kind, blob);
+        log(`${kind} 舊方式完成`);
         directFailed();
         delete p.up[kind];
       }
     } else {
       await uploadLegacy(p, kind, blob);
+      log(`${kind} 舊方式完成`);
     }
     p.sent[kind] = true;
     doneBytes += blob.size;

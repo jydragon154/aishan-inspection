@@ -9,9 +9,15 @@ const failMode = () => localStorage.getItem('wb:mockFail') || '';
 let chunkCalls = 0;
 export const mockStats = { chunks: 0, failed: 0, legacy: 0, calls: {} };
 
-export async function mockPutChunk(url, chunk, start, total) {
+// 另有 'no308'（像 iPhone：續傳中回 200）、'hang'（直傳沒有回應，直到逾時）
+export async function mockPutChunk(url, chunk, start, total, timeoutMs = 25000) {
   await new Promise((r) => setTimeout(r, 30));
   chunkCalls++;
+  if (failMode() === 'hang') {
+    await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 1500))); // 縮短等待以加快測試
+    mockStats.failed++;
+    throw Object.assign(new Error('上傳中斷'), { net: true });
+  }
   if (!navigator.onLine || failMode() === 'blocked' || (failMode() === 'flaky' && chunkCalls % 3 === 0)) {
     mockStats.failed++;
     throw Object.assign(new Error('上傳中斷'), { net: true });
@@ -22,7 +28,7 @@ export async function mockPutChunk(url, chunk, start, total) {
   u.parts.push(chunk);
   u.received += chunk.size;
   mockStats.chunks++;
-  if (u.received < total) return { status: 308 };
+  if (u.received < total) return { status: failMode() === 'no308' ? 200 : 308 };
   const blob = new Blob(u.parts, { type: 'image/jpeg' });
   const data = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(blob); });
   files.set(u.id + ':' + u.kind, data);
