@@ -1,0 +1,102 @@
+// 模擬雲端（僅供測試）：規則與 apps-script/Code.gs 相同。
+// 啟用：在瀏覽器主控台執行 localStorage['wb:mock']='true' 後重新整理。
+// 測試帳號：任何 Gmail，邀請碼 TEST1234；Gmail 以 admin 開頭者為管理者。
+const KEY = 'wb:mockdb';
+const files = new Map(); // 檔案只放記憶體
+const S = JSON.parse(localStorage.getItem(KEY) || '{"projects":[],"photos":[],"sessions":{}}');
+const save = () => localStorage.setItem(KEY, JSON.stringify(S));
+const fail = (msg, code = '') => ({ ok: false, error: msg, code });
+const safe = (s) => String(s || '').trim().replace(/[\\/:*?"<>|\r\n\t]/g, '_').slice(0, 60) || '未命名地點';
+const user = (email) => ({ email, name: email.split('@')[0], admin: email.startsWith('admin') });
+
+export function handle(req) {
+  try {
+    if (req.action === 'login') {
+      const email = String(req.email || '').trim().toLowerCase();
+      if (!email.includes('@') || String(req.code).trim().toUpperCase() !== 'TEST1234') return fail('Gmail 或邀請碼不正確，或帳號尚未啟用');
+      const token = 'mock' + Math.random().toString(36).slice(2);
+      S.sessions[token] = email;
+      save();
+      return { ok: true, token, me: user(email) };
+    }
+    const email = S.sessions[req.token];
+    if (!email) return fail('請重新登入', 'AUTH');
+    const me = user(email);
+    const r = A[req.action]?.(req, me);
+    if (!r) return fail('未知的操作');
+    return r.ok === false ? r : { ok: true, ...r };
+  } finally {
+    save();
+  }
+}
+
+const proj = (id) => S.projects.find((p) => p.id === id && !p.deleted);
+const photo = (id) => S.photos.find((p) => p.id === id);
+
+const A = {
+  projects: (req, me) => ({
+    me,
+    projects: S.projects.filter((p) => !p.deleted).map((p) => {
+      const ok = S.photos.filter((x) => x.projectId === p.id && x.status === 'ok');
+      return { id: p.id, name: p.name, archived: p.archived, created: p.created, count: ok.length, last: Math.max(0, ...ok.map((x) => x.shotAt)) };
+    }),
+  }),
+  createProject: (req, me) => {
+    if (proj(req.id)) return {};
+    if (S.projects.some((p) => !p.deleted && p.name === req.name)) return fail('已有同名專案：' + req.name);
+    S.projects.push({ id: req.id, name: req.name, archived: false, created: Date.now(), by: me.email, deleted: false });
+    return {};
+  },
+  renameProject: (req) => {
+    if (S.projects.some((p) => !p.deleted && p.name === req.name && p.id !== req.id)) return fail('已有同名專案');
+    proj(req.id).name = req.name;
+    return {};
+  },
+  archiveProject: (req) => { proj(req.id).archived = !!req.archived; return {}; },
+  deleteProject: (req, me) => {
+    if (!me.admin) return fail('只有管理者可以刪除專案');
+    proj(req.id).deleted = true;
+    S.photos.filter((x) => x.projectId === req.id).forEach((x) => { x.status = 'deleted'; });
+    return {};
+  },
+  register: (req, me) => {
+    if (!proj(req.projectId)) return fail('專案不存在或已刪除');
+    const ex = photo(req.clientId);
+    if (ex) return { seq: ex.seq, name: ex.name, origName: ex.origName };
+    const loc = safe(req.location);
+    const seq = 1 + Math.max(0, ...S.photos.filter((x) => x.projectId === req.projectId && safe(x.location) === loc).map((x) => x.seq));
+    const base = `${loc}_${req.date}_${String(seq).padStart(3, '0')}`;
+    const rec = { ...req, id: req.clientId, seq, name: base + '.jpg', origName: req.mode === 'none' ? '' : base + '_原圖.jpg', author: me.email, status: 'uploading', files: {} };
+    delete rec.action; delete rec.token; delete rec.clientId;
+    S.photos.push(rec);
+    return { seq, name: rec.name, origName: rec.origName };
+  },
+  uploadFile: (req, me) => {
+    const p = photo(req.clientId);
+    if (!p) return fail('找不到照片紀錄');
+    if (p.author !== me.email) return fail('只能上傳自己拍的照片');
+    files.set(p.id + ':' + req.kind, req.data);
+    p.files[req.kind] = true;
+    if (p.files.main && p.files.thumb && (p.mode === 'none' || p.files.original)) p.status = 'ok';
+    return { done: p.status === 'ok' };
+  },
+  photos: (req) => ({
+    photos: S.photos.filter((x) => x.projectId === req.projectId && x.status === 'ok').map((x) => ({
+      id: x.id, seq: x.seq, name: x.name, origName: x.origName, location: x.location, mode: x.mode, item: x.item,
+      phase: x.phase, note: x.note, author: x.author, authorName: x.author.split('@')[0], shotAt: x.shotAt,
+    })),
+  }),
+  file: (req) => {
+    const d = files.get(req.clientId + ':' + req.kind);
+    return d ? { data: d } : fail('檔案不存在（模擬雲端重新整理後檔案會消失）');
+  },
+  deletePhoto: (req, me) => {
+    const p = photo(req.clientId);
+    if (!p) return {};
+    if (p.author !== me.email && !me.admin) return fail('只能刪除自己拍的照片');
+    p.status = 'deleted';
+    return {};
+  },
+  ocr: () => ({ text: '臺中市西屯區\n文心路三段\n241號\n3F' }),
+  nearby: () => ({ address: '臺中市西屯區文心路三段241號', places: ['文心森林公園', '惠中國小', '市政路口'] }),
+};

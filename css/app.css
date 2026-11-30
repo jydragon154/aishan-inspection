@@ -155,6 +155,20 @@ textarea.field { resize: vertical; }
 .info b { font-weight: 500; word-break: break-all; }
 .actions { display: flex; flex-direction: column; gap: 10px; padding: 0 16px; }
 
+.tile .by { display: inline-block; font-size: 11px; color: var(--muted); margin-left: 6px; }
+
+/* 登入 */
+.login { max-width: 380px; margin: 8px auto 0; display: flex; flex-direction: column; }
+.login img { border-radius: 16px; align-self: center; }
+.login h2 { text-align: center; margin: 14px 0 6px; }
+.login p { text-align: center; line-height: 1.6; margin: 0 0 6px; }
+.login label { font-size: 14px; font-weight: 700; margin: 16px 0 6px; }
+
+/* 清單選擇 */
+.choices { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 14px; max-height: 50vh; overflow: auto; }
+.choice { text-align: left; padding: 12px; border: 1px solid #cfcfc4; border-radius: 10px; font-size: 15px; line-height: 1.4; }
+.choice:active { background: #e4ece6; }
+
 /* 設定 */
 .group { background: #fff; border: 1px solid var(--line); border-radius: 14px; margin-bottom: 18px; }
 .group > div { padding: 13px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 15px; }

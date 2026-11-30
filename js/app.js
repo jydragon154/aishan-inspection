@@ -2,9 +2,12 @@ import { db } from './db.js';
 import {
   DEFAULT_BOARD, drawOverlay, renderComposite, canvasToBlob, fmtDate, fmtDateCompact, itemText,
 } from './render.js';
+import { $, store, uid, esc, isoDate, safeName, mb, toast, dialog, choose, blobToBase64 } from './util.js';
+import { api, cloudOn, session, setSession, isNetErr } from './api.js';
+import {
+  syncNow, onSync, syncState, uploadPaused, syncProjects, removeProjectLocal, fetchRemotePhotos, fetchFile, loadThumbs,
+} from './sync.js';
 
-// ---------- 共用工具 ----------
-const $ = (s, el = document) => el.querySelector(s);
 const app = $('#app');
 const MODES = { board: '白板', time: '僅時間', none: '不加註' };
 const MODE_HINTS = {
@@ -15,21 +18,11 @@ const MODE_HINTS = {
 const PHASES = ['施工前', '施工中', '施工後'];
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
-const state = { manage: false, showArchived: false, urls: [] };
+const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+const state = { manage: false, showArchived: false, urls: [], view: '' };
 
-const store = {
-  get(k, d) {
-    try { const v = localStorage.getItem('wb:' + k); return v == null ? d : JSON.parse(v); } catch { return d; }
-  },
-  set(k, v) { localStorage.setItem('wb:' + k, JSON.stringify(v)); },
-};
-
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const pad2 = (n) => String(n).padStart(2, '0');
-const isoDate = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-const safeName = (s) => s.trim().replace(/[\\/:*?"<>|\r\n\t]/g, '_').slice(0, 60) || '未命名地點';
-const mb = (n) => (n / 1048576).toFixed(n > 1048576 * 100 ? 0 : 1) + ' MB';
+const me = () => session() || { email: '', name: '', admin: false };
+const online = () => navigator.onLine;
 
 function objUrl(blob) {
   const u = URL.createObjectURL(blob);
@@ -41,58 +34,18 @@ function revokeUrls() {
   state.urls = [];
 }
 
-let toastTimer;
-function toast(msg) {
-  const t = $('#toast');
-  t.textContent = msg;
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+// 需要雲端的操作：沒設定雲端時直接略過（只改手機），離線時擋下
+async function cloud(action, payload) {
+  if (!cloudOn()) return null;
+  if (!online()) throw new Error('這個操作需要網路');
+  return api(action, payload);
 }
 
-// 對話框：有 input 時回傳字串（取消為 null），否則回傳 true/false
-function dialog({ title, message = '', input = false, value = '', placeholder = '', okText = '確定', cancelText = '取消', danger = false }) {
-  return new Promise((resolve) => {
-    const back = document.createElement('div');
-    back.className = 'modal-back';
-    back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
-      <h3>${esc(title)}</h3>
-      ${message ? `<p>${esc(message)}</p>` : ''}
-      ${input ? `<input class="field" value="${esc(value)}" placeholder="${esc(placeholder)}">` : ''}
-      <div class="modal-actions">
-        ${cancelText ? `<button class="btn ghost" data-a="cancel">${esc(cancelText)}</button>` : ''}
-        <button class="btn ${danger ? 'danger' : 'primary'}" data-a="ok">${esc(okText)}</button>
-      </div></div>`;
-    document.body.appendChild(back);
-    const inp = back.querySelector('input');
-    const done = (ok) => { back.remove(); resolve(input ? (ok ? inp.value : null) : ok); };
-    if (inp) {
-      setTimeout(() => inp.focus(), 60);
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); });
-    }
-    back.addEventListener('click', (e) => {
-      const a = e.target.closest('[data-a]')?.dataset.a;
-      if (a) done(a === 'ok');
-      else if (e.target === back) done(false);
-    });
-  });
-}
-
-// 檔名：二樓_20261130_001.jpg / 二樓_20261130_001_原圖.jpg（未編號前顯示「待編號」）
+// 檔名：雲端發號後用雲端給的名稱，之前顯示「待編號」
 function photoName(p, kind = 'main') {
-  const seq = p.seq != null ? String(p.seq).padStart(3, '0') : '待編號';
+  if (p.seq != null && p.name) return kind === 'original' ? p.origName : p.name;
   const suffix = kind === 'original' && p.mode !== 'none' ? '_原圖' : '';
-  return `${p.baseName}_${seq}${suffix}.jpg`;
-}
-
-function pendingBanner(n) {
-  if (!n) return '';
-  const paused = store.get('uploadPaused', false);
-  return `<div class="banner ${paused ? 'paused' : ''}">尚未上傳 ${n} 張${paused ? '（已暫停上傳）' : '（雲端將於下一階段接上）'}</div>`;
-}
-
-async function countPending() {
-  return (await db.getAll('photos')).filter((p) => p.status !== 'uploaded').length;
+  return `${p.baseName}_待編號${suffix}.jpg`;
 }
 
 function loadImage(blob) {
@@ -105,24 +58,102 @@ function loadImage(blob) {
   });
 }
 
+// ---------- 上傳狀態列 ----------
+async function updateBanner() {
+  const el = $('#syncBanner');
+  if (!el) return;
+  const all = await db.getAll('photos');
+  const pending = all.filter((p) => p.status !== 'uploaded');
+  const errors = pending.filter((p) => p.status === 'error').length;
+  const n = pending.length;
+  if (!n) { el.hidden = true; return; }
+  let txt;
+  let cls = '';
+  if (!cloudOn()) txt = `尚未上傳 ${n} 張（尚未設定雲端）`;
+  else if (uploadPaused()) { txt = `尚未上傳 ${n} 張（已暫停上傳）`; cls = 'paused'; }
+  else if (syncState.running) txt = `上傳中⋯ 剩 ${n} 張`;
+  else if (!online() || syncState.offline) txt = `尚未上傳 ${n} 張（離線中，連上網路後自動上傳）`;
+  else if (errors) { txt = `尚未上傳 ${n} 張（${errors} 張上傳失敗，稍後自動重試）`; cls = 'paused'; }
+  else txt = `尚未上傳 ${n} 張`;
+  el.className = 'banner ' + cls;
+  el.textContent = txt;
+  el.hidden = false;
+}
+
+function updateTile(p) {
+  const tile = document.querySelector(`[data-photo="${p.id}"]`);
+  if (!tile) return;
+  tile.querySelector('.name').textContent = photoName(p);
+  const b = tile.querySelector('.badge');
+  b.className = 'badge ' + p.status;
+  b.textContent = STATUS[p.status] || p.status;
+}
+
 // ---------- 路由 ----------
 async function route() {
   revokeUrls();
   const parts = (location.hash.slice(1) || '/').split('/').filter(Boolean);
   window.scrollTo(0, 0);
-  if (parts[0] === 'p' && parts[1]) return viewProject(parts[1]);
-  if (parts[0] === 'settings') return viewSettings();
+  if (cloudOn() && !session()) { state.view = 'login'; return viewLogin(); }
+  if (parts[0] === 'p' && parts[1]) { state.view = 'p:' + parts[1]; return viewProject(parts[1]); }
+  if (parts[0] === 'settings') { state.view = 'settings'; return viewSettings(); }
+  state.view = 'home';
   return viewProjects();
+}
+
+// ---------- 登入 ----------
+function viewLogin() {
+  app.innerHTML = `
+  <header class="top"><h1>工程小白板</h1></header>
+  <main class="sheet">
+    <div class="login">
+      <img src="icons/icon-192.png" alt="" width="72" height="72">
+      <h2>登入</h2>
+      <p class="muted">請輸入管理者給你的 Gmail 與邀請碼。登入一次後會一直保持登入，離線也能使用。</p>
+      <label for="lEmail">Gmail</label>
+      <input id="lEmail" class="field" type="email" autocomplete="email" inputmode="email" placeholder="name@gmail.com" value="${esc(store.get('lastEmail', ''))}">
+      <label for="lCode">邀請碼</label>
+      <input id="lCode" class="field" autocomplete="off" autocapitalize="characters" placeholder="8 碼英數字">
+      <button class="btn primary block" id="lGo">登入</button>
+    </div>
+  </main>`;
+  const go = async () => {
+    const email = $('#lEmail').value.trim();
+    const code = $('#lCode').value.trim();
+    if (!email || !code) { toast('請輸入 Gmail 與邀請碼'); return; }
+    if (!online()) { toast('第一次登入需要網路'); return; }
+    const btn = $('#lGo');
+    btn.disabled = true;
+    btn.textContent = '登入中⋯';
+    try {
+      const r = await api('login', { email, code });
+      store.set('lastEmail', email);
+      setSession({ token: r.token, ...r.me });
+      try { await syncProjects(); } catch (e) { console.warn(e); }
+      toast(`歡迎，${r.me.name}`);
+      location.hash = '#/';
+      route();
+      syncNow();
+    } catch (e) {
+      toast(e.message);
+      btn.disabled = false;
+      btn.textContent = '登入';
+    }
+  };
+  $('#lGo').onclick = go;
+  $('#lCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  app.onclick = null;
 }
 
 // ---------- 專案列表 ----------
 function projectCard(p, s, isArchived) {
-  const sub = s ? `最近拍攝 ${fmtDate(new Date(s.last))} · ${s.n} 筆紀錄` : '尚未拍攝 · 0 筆紀錄';
+  const sub = s.n ? `最近拍攝 ${fmtDate(new Date(s.last))} · ${s.n} 筆紀錄` : '尚未拍攝 · 0 筆紀錄';
+  const canDelete = !cloudOn() || me().admin;
   const actions = state.manage || isArchived
     ? `<div class="card-actions">
         <button data-act="rename" data-id="${p.id}">改名</button>
         <button data-act="${isArchived ? 'unarchive' : 'archive'}" data-id="${p.id}">${isArchived ? '取消封存' : '封存'}</button>
-        <button class="danger" data-act="delete" data-id="${p.id}">刪除</button>
+        ${canDelete ? `<button class="danger" data-act="delete" data-id="${p.id}">刪除</button>` : ''}
       </div>`
     : '';
   return `<div class="card">
@@ -132,22 +163,23 @@ function projectCard(p, s, isArchived) {
     </button>${actions}</div>`;
 }
 
-async function viewProjects() {
+async function viewProjects(fresh = false) {
   const projects = (await db.getAll('projects')).sort((a, b) => b.createdAt - a.createdAt);
   const photos = await db.getAll('photos');
+  // 筆數 = 雲端已上傳筆數 + 手機內尚未上傳筆數
   const stats = {};
+  for (const p of projects) stats[p.id] = { n: p.count || 0, last: p.last || 0 };
   for (const ph of photos) {
     const s = (stats[ph.projectId] ??= { n: 0, last: 0 });
-    s.n++;
+    if (ph.status !== 'uploaded' || !projects.find((p) => p.id === ph.projectId)?.synced) s.n++;
     s.last = Math.max(s.last, ph.shotAt);
   }
   const active = projects.filter((p) => !p.archived);
   const archived = projects.filter((p) => p.archived);
-  const pending = photos.filter((p) => p.status !== 'uploaded').length;
 
   app.innerHTML = `
   <header class="top"><h1>我的專案</h1><button class="icon-btn" data-go="#/settings" aria-label="設定">⚙</button></header>
-  ${pendingBanner(pending)}
+  <div id="syncBanner" class="banner" hidden></div>
   <main class="sheet">
     <div class="row-head">
       <span class="muted">${active.length} 個專案</span>
@@ -161,6 +193,7 @@ async function viewProjects() {
       <button class="link sub" data-act="toggleArchived">${state.showArchived ? '▾' : '▸'} 已封存（${archived.length}）</button>
       ${state.showArchived ? `<div class="list archived">${archived.map((p) => projectCard(p, stats[p.id], true)).join('')}</div>` : ''}` : ''}
   </main>`;
+  updateBanner();
 
   app.onclick = async (e) => {
     const go = e.target.closest('[data-go]');
@@ -168,73 +201,103 @@ async function viewProjects() {
     const b = e.target.closest('[data-act]');
     if (!b) return;
     const proj = projects.find((p) => p.id === b.dataset.id);
-    switch (b.dataset.act) {
-      case 'manage':
-        state.manage = !state.manage;
-        return viewProjects();
-      case 'toggleArchived':
-        state.showArchived = !state.showArchived;
-        return viewProjects();
-      case 'new': {
-        const name = (await dialog({ title: '新增專案', input: true, placeholder: '例如：校園改善工程' }))?.trim();
-        if (!name) return;
-        if (projects.some((p) => p.name === name)) { toast('已有同名專案'); return; }
-        await db.put('projects', { id: uid(), name, createdAt: Date.now(), archived: false, recentLocations: [], recentItems: [] });
-        return viewProjects();
+    try {
+      switch (b.dataset.act) {
+        case 'manage':
+          state.manage = !state.manage;
+          return viewProjects(true);
+        case 'toggleArchived':
+          state.showArchived = !state.showArchived;
+          return viewProjects(true);
+        case 'new': {
+          const name = (await dialog({ title: '新增專案', input: true, placeholder: '例如：校園改善工程' }))?.trim();
+          if (!name) return;
+          if (projects.some((p) => p.name === name)) { toast('已有同名專案'); return; }
+          const id = uid();
+          await cloud('createProject', { id, name });
+          await db.put('projects', { id, name, createdAt: Date.now(), archived: false, recentLocations: [], recentItems: [], synced: cloudOn() });
+          return viewProjects(true);
+        }
+        case 'rename': {
+          const name = (await dialog({ title: '專案改名', message: '雲端資料夾會一起改名。', input: true, value: proj.name }))?.trim();
+          if (!name || name === proj.name) return;
+          if (projects.some((p) => p.name === name)) { toast('已有同名專案'); return; }
+          await cloud('renameProject', { id: proj.id, name });
+          proj.name = name;
+          await db.put('projects', proj);
+          toast('已改名');
+          return viewProjects(true);
+        }
+        case 'archive':
+        case 'unarchive': {
+          const archivedNow = b.dataset.act === 'archive';
+          await cloud('archiveProject', { id: proj.id, archived: archivedNow });
+          proj.archived = archivedNow;
+          await db.put('projects', proj);
+          toast(archivedNow ? '已封存' : '已取消封存');
+          return viewProjects(true);
+        }
+        case 'delete': {
+          const unsent = photos.filter((ph) => ph.projectId === proj.id && ph.status !== 'uploaded').length;
+          const v = await dialog({
+            title: '刪除專案',
+            message: `將刪除「${proj.name}」${cloudOn() ? '，雲端資料夾會移到垃圾桶（30 天內可救回）' : ''}${unsent ? `。手機內有 ${unsent} 張尚未上傳，會一併刪除且無法復原` : ''}。請輸入專案名稱確認。`,
+            input: true, placeholder: proj.name, okText: '刪除', danger: true,
+          });
+          if (v == null) return;
+          if (v.trim() !== proj.name) { toast('名稱不符，未刪除'); return; }
+          await cloud('deleteProject', { id: proj.id });
+          await removeProjectLocal(proj.id);
+          toast('已刪除專案');
+          return viewProjects(true);
+        }
       }
-      case 'rename': {
-        const name = (await dialog({ title: '專案改名', input: true, value: proj.name }))?.trim();
-        if (!name || name === proj.name) return;
-        if (projects.some((p) => p.name === name)) { toast('已有同名專案'); return; }
-        proj.name = name;
-        await db.put('projects', proj);
-        toast('已改名');
-        return viewProjects();
-      }
-      case 'archive':
-      case 'unarchive':
-        proj.archived = b.dataset.act === 'archive';
-        await db.put('projects', proj);
-        toast(proj.archived ? '已封存' : '已取消封存');
-        return viewProjects();
-      case 'delete': {
-        const mine = photos.filter((ph) => ph.projectId === proj.id);
-        const unsent = mine.filter((ph) => ph.status !== 'uploaded').length;
-        const v = await dialog({
-          title: '刪除專案',
-          message: `將刪除「${proj.name}」及手機內 ${mine.length} 筆紀錄${unsent ? `，其中 ${unsent} 張尚未上傳，刪除後無法復原` : ''}。請輸入專案名稱確認。`,
-          input: true, placeholder: proj.name, okText: '刪除', danger: true,
-        });
-        if (v == null) return;
-        if (v.trim() !== proj.name) { toast('名稱不符，未刪除'); return; }
-        for (const ph of mine) await db.del('photos', ph.id);
-        await db.del('projects', proj.id);
-        toast('已刪除專案');
-        return viewProjects();
-      }
+    } catch (err) {
+      toast(err.message);
     }
   };
+
+  if (!fresh && cloudOn() && session() && online()) {
+    syncProjects()
+      .then((m) => { if (m) setSession({ ...session(), ...m }); if (state.view === 'home') viewProjects(true); })
+      .catch((e) => console.warn('專案同步失敗', e.message));
+  }
 }
 
 // ---------- 專案頁 ----------
-function photoTile(p) {
-  return `<button class="tile" data-photo="${p.id}">
-    <img src="${objUrl(p.thumb)}" alt="" loading="lazy">
-    <div class="meta"><div class="name">${esc(photoName(p))}</div>
-    <span class="badge ${p.status}">${STATUS[p.status] || p.status}</span></div>
+const fromLocal = (p) => ({
+  id: p.id, local: p, name: photoName(p), origName: photoName(p, 'original'), status: p.status, thumb: p.thumb,
+  mode: p.mode, location: p.location, item: p.item, phase: p.phase, note: p.note, dateText: p.dateText,
+  author: p.author, authorName: p.authorName || p.author, shotAt: p.shotAt, createdAt: p.createdAt, error: p.error,
+});
+const fromRemote = (r) => ({
+  id: r.id, remote: r, name: r.name, origName: r.origName, status: 'uploaded', thumb: r.thumb, mode: r.mode,
+  location: r.location, item: r.item, phase: r.phase, note: r.note, dateText: fmtDate(new Date(r.shotAt)),
+  author: r.author, authorName: r.authorName, shotAt: r.shotAt, createdAt: r.shotAt,
+});
+
+function photoTile(it) {
+  return `<button class="tile" data-photo="${it.id}">
+    <img src="${it.thumb ? objUrl(it.thumb) : BLANK}" alt="" loading="lazy">
+    <div class="meta"><div class="name">${esc(it.name)}</div>
+    <span class="badge ${it.status}">${STATUS[it.status] || it.status}</span>
+    ${cloudOn() && it.authorName ? `<span class="by">${esc(it.authorName)}</span>` : ''}</div>
   </button>`;
 }
 
-async function viewProject(id) {
+async function viewProject(id, fresh = false) {
   const p = await db.get('projects', id);
   if (!p) { location.hash = '#/'; return; }
   const mode = store.get('mode:' + id, 'board');
-  const photos = (await db.photosOf(id)).sort((a, b) => b.createdAt - a.createdAt);
-  const pending = await countPending();
+  const local = await db.byProject('photos', id);
+  const remote = await db.byProject('remote', id);
+  const localIds = new Set(local.map((x) => x.id));
+  const items = [...local.map(fromLocal), ...remote.filter((r) => !localIds.has(r.id)).map(fromRemote)]
+    .sort((a, b) => b.shotAt - a.shotAt || b.createdAt - a.createdAt);
 
   app.innerHTML = `
   <header class="top"><button class="icon-btn" data-go="#/" aria-label="返回">‹</button><h1>${esc(p.name)}</h1></header>
-  ${pendingBanner(pending)}
+  <div id="syncBanner" class="banner" hidden></div>
   <main class="sheet">
     <div class="seg">${Object.entries(MODES).map(([k, v]) => `<button class="${k === mode ? 'on' : ''}" data-mode="${k}">${v}</button>`).join('')}</div>
     <p class="mode-hint">${MODE_HINTS[mode]}</p>
@@ -242,9 +305,11 @@ async function viewProject(id) {
       <button class="shutter" data-act="shoot" aria-label="拍照"></button>
       <button class="link" data-act="pick">從相簿選擇</button>
     </div>
-    <div class="row-head"><span class="muted">${photos.length} 筆紀錄</span></div>
-    <div class="grid">${photos.map(photoTile).join('') || '<p class="empty">尚未拍攝</p>'}</div>
+    <div class="row-head"><span class="muted">${items.length} 筆紀錄${cloudOn() ? '（全組）' : ''}</span>
+      ${cloudOn() && !online() ? '<span class="muted">離線：顯示上次的資料</span>' : ''}</div>
+    <div class="grid">${items.map(photoTile).join('') || '<p class="empty">尚未拍攝</p>'}</div>
   </main>`;
+  updateBanner();
 
   const onFile = (inp) => {
     inp.onchange = () => {
@@ -260,13 +325,32 @@ async function viewProject(id) {
     const go = e.target.closest('[data-go]');
     if (go) { location.hash = go.dataset.go; return; }
     const m = e.target.closest('[data-mode]');
-    if (m) { store.set('mode:' + id, m.dataset.mode); viewProject(id); return; }
+    if (m) { store.set('mode:' + id, m.dataset.mode); viewProject(id, true); return; }
     const tile = e.target.closest('[data-photo]');
-    if (tile) { openViewer(photos.find((x) => x.id === tile.dataset.photo)); return; }
+    if (tile) { openViewer(items.find((x) => x.id === tile.dataset.photo)); return; }
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'shoot') $('#cameraInput').click();
     if (act === 'pick') $('#pickInput').click();
   };
+
+  // 從雲端更新全組照片，並補抓縮圖
+  if (cloudOn() && session() && online()) {
+    if (!fresh) {
+      fetchRemotePhotos(id)
+        .then(() => { if (state.view === 'p:' + id && !document.querySelector('.layer')) viewProject(id, true); })
+        .catch((e) => console.warn('照片清單更新失敗', e.message));
+    } else {
+      const missing = items.filter((it) => !it.thumb && it.remote).map((it) => it.id);
+      if (missing.length) {
+        loadThumbs(missing, (pid, blob) => {
+          const img = document.querySelector(`[data-photo="${pid}"] img`);
+          if (img) img.src = objUrl(blob);
+          const it = items.find((x) => x.id === pid);
+          if (it) it.thumb = blob;
+        });
+      }
+    }
+  }
 }
 
 // ---------- 白板編輯器 ----------
@@ -282,6 +366,7 @@ async function openEditor(projectId, file, mode) {
   const chips = (list) => list.map((v) => `<button class="chip" data-chip="${esc(v)}">${esc(v)}</button>`).join('');
   const recentLocs = project.recentLocations || [];
   const recentItems = project.recentItems || [];
+  const cloudTools = cloudOn();
 
   const layer = document.createElement('div');
   layer.className = 'layer';
@@ -303,8 +388,8 @@ async function openEditor(projectId, file, mode) {
       ${recentLocs.length ? `<div class="chips" data-for="fLoc">${chips(recentLocs)}</div>` : ''}
       <div class="tools">
         <button class="tool" data-act="gps">📍 GPS 座標</button>
-        <button class="tool" disabled>門牌辨識（待接雲端）</button>
-        <button class="tool" disabled>附近地名（待接雲端）</button>
+        <button class="tool" data-act="plate" ${cloudTools ? '' : 'disabled'}>🏠 門牌辨識</button>
+        <button class="tool" data-act="nearby" ${cloudTools ? '' : 'disabled'}>🗺 附近地名</button>
       </div>
       ${isBoard ? `
         <label for="fItem">施作項目</label>
@@ -315,7 +400,7 @@ async function openEditor(projectId, file, mode) {
         <textarea id="fNote" class="field" rows="2" placeholder="選填">${esc(fields.note)}</textarea>` : ''}
       <label for="fDate">日期</label>
       <input id="fDate" class="field" type="date" value="${isoDate(shotAt)}">
-      <p class="hint">提示：可按鍵盤上的麥克風用語音輸入。</p>
+      <p class="hint">提示：可按鍵盤上的麥克風用語音輸入。門牌辨識、附近地名需要網路。</p>
       ${isBoard ? '<button class="btn ghost block" data-act="clear">清除重填</button>' : ''}
     </div>
   </div>`;
@@ -347,12 +432,14 @@ async function openEditor(projectId, file, mode) {
     ctx.drawImage(base, 0, 0);
     rect = drawOverlay(ctx, cv.width, cv.height, mode, board, getData());
     if (rect) {
+      const hx = Math.min(rect.x + rect.w, cv.width - 10 * dpr);
+      const hy = Math.min(rect.y + rect.h, cv.height - 10 * dpr);
       ctx.save();
       ctx.fillStyle = '#ffb020';
       ctx.strokeStyle = '#fff';
       ctx.lineWidth = 2 * dpr;
       ctx.beginPath();
-      ctx.arc(rect.x + rect.w, rect.y + rect.h, 9 * dpr, 0, Math.PI * 2);
+      ctx.arc(hx, hy, 9 * dpr, 0, Math.PI * 2);
       ctx.fill(); ctx.stroke();
       ctx.restore();
     }
@@ -387,10 +474,15 @@ async function openEditor(projectId, file, mode) {
     const r = cv.getBoundingClientRect();
     return { x: ((e.clientX - r.left) * cv.width) / r.width, y: ((e.clientY - r.top) * cv.height) / r.height };
   };
+  const keepInside = () => {
+    board.x = rect.x / cv.width;
+    board.y = rect.y / cv.height;
+  };
   cv.addEventListener('pointerdown', (e) => {
     if (!isBoard || !rect) return;
     const p = pt(e);
-    const hx = rect.x + rect.w, hy = rect.y + rect.h;
+    const hx = Math.min(rect.x + rect.w, cv.width - 10 * dpr);
+    const hy = Math.min(rect.y + rect.h, cv.height - 10 * dpr);
     if (Math.hypot(p.x - hx, p.y - hy) < 26 * dpr) {
       drag = { type: 'resize', sx: p.x, sw: rect.w };
     } else if (p.x >= rect.x && p.x <= rect.x + rect.w && p.y >= rect.y && p.y <= rect.y + rect.h) {
@@ -410,9 +502,7 @@ async function openEditor(projectId, file, mode) {
       if (bsize) bsize.value = Math.round(board.w * 100);
     }
     draw();
-    // 存回夾在畫面內的實際位置
-    board.x = rect.x / cv.width;
-    board.y = rect.y / cv.height;
+    keepInside();
   });
   const endDrag = () => {
     if (!drag) return;
@@ -424,8 +514,7 @@ async function openEditor(projectId, file, mode) {
   bsize?.addEventListener('input', () => {
     board.w = bsize.value / 100;
     draw();
-    board.x = rect.x / cv.width;
-    board.y = rect.y / cv.height;
+    keepInside();
     store.set('board:' + projectId, board);
   });
 
@@ -446,7 +535,7 @@ async function openEditor(projectId, file, mode) {
     busy = true;
     const btn = $('[data-act="save"]', layer);
     btn.disabled = true;
-    btn.textContent = '處理中…';
+    btn.textContent = '處理中⋯';
     try {
       const date = getDate();
       const data = getData();
@@ -469,7 +558,8 @@ async function openEditor(projectId, file, mode) {
         baseName: `${safeName(loc)}_${fmtDateCompact(date)}`,
         seq: null, // 上傳時由雲端統一發號
         status: 'pending',
-        author: store.get('userName', ''),
+        author: me().email,
+        authorName: me().name,
         composite,
         original,
         thumb,
@@ -486,6 +576,7 @@ async function openEditor(projectId, file, mode) {
       close();
       toast('已儲存，等待上傳');
       route();
+      syncNow();
     } catch (err) {
       console.error(err);
       toast('儲存失敗：' + err.message);
@@ -493,6 +584,67 @@ async function openEditor(projectId, file, mode) {
       btn.disabled = false;
       btn.textContent = '儲存';
     }
+  }
+
+  // 門牌辨識：另拍一張門牌照片，送雲端辨識文字
+  async function plate(btn) {
+    if (!online()) { toast('門牌辨識需要網路'); return; }
+    const inp = $('#plateInput');
+    inp.value = '';
+    inp.onchange = async () => {
+      const f = inp.files?.[0];
+      inp.value = '';
+      if (!f) return;
+      const label = btn.textContent;
+      btn.textContent = '辨識中⋯';
+      btn.disabled = true;
+      try {
+        const { img: pimg, url } = await loadImage(f);
+        const small = renderComposite(pimg, 'none', null, {}, 1600);
+        URL.revokeObjectURL(url);
+        const { text } = await api('ocr', { data: await blobToBase64(await canvasToBlob(small, 0.85)) }, 60000);
+        const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
+        if (!lines.length) { toast('沒有辨識到文字，請靠近門牌再拍一次'); return; }
+        const joined = lines.join('');
+        const addrLike = lines.filter((l) => /[路街巷弄號段里村鄰樓]/.test(l));
+        const options = [...new Set([joined, addrLike.join(''), ...lines])].filter(Boolean).slice(0, 10);
+        const pick = await choose('辨識結果', options, '選一個當作地點，之後還可以再修改');
+        if (pick) { fLoc.value = pick; draw(); }
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        btn.textContent = label;
+        btn.disabled = false;
+      }
+    };
+    inp.click();
+  }
+
+  // 附近地名：GPS 定位後查詢地址與附近地標
+  function nearby(btn) {
+    if (!online()) { toast('附近地名需要網路'); return; }
+    if (!navigator.geolocation) { toast('此裝置不支援定位'); return; }
+    const label = btn.textContent;
+    btn.textContent = '查詢中⋯';
+    btn.disabled = true;
+    const done = () => { btn.textContent = label; btn.disabled = false; };
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const r = await api('nearby', { lat: pos.coords.latitude, lng: pos.coords.longitude }, 60000);
+          const options = [r.address, ...r.places].filter(Boolean);
+          if (!options.length) { toast('附近找不到地名'); return; }
+          const pick = await choose('附近地名', options);
+          if (pick) { fLoc.value = pick; draw(); }
+        } catch (e) {
+          toast(e.message);
+        } finally {
+          done();
+        }
+      },
+      (err) => { done(); toast('無法取得定位：' + err.message); },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+    );
   }
 
   layer.addEventListener('click', async (e) => {
@@ -510,8 +662,11 @@ async function openEditor(projectId, file, mode) {
       draw();
       return;
     }
-    const act = e.target.closest('[data-act]')?.dataset.act;
+    const btn = e.target.closest('[data-act]');
+    const act = btn?.dataset.act;
     if (act === 'save') save();
+    if (act === 'plate') plate(btn);
+    if (act === 'nearby') nearby(btn);
     if (act === 'cancel') {
       if (await dialog({ title: '放棄這張照片？', message: '照片尚未儲存，離開後不會保留。', okText: '放棄', danger: true })) close();
     }
@@ -526,8 +681,7 @@ async function openEditor(projectId, file, mode) {
     }
     if (act === 'gps') {
       if (!navigator.geolocation) { toast('此裝置不支援定位'); return; }
-      const btn = e.target.closest('[data-act]');
-      btn.textContent = '定位中…';
+      btn.textContent = '定位中⋯';
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           fLoc.value = `${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`;
@@ -542,32 +696,38 @@ async function openEditor(projectId, file, mode) {
 }
 
 // ---------- 照片檢視 ----------
-function openViewer(photo) {
+function openViewer(it) {
   const urls = [];
   const u = (b) => { const x = URL.createObjectURL(b); urls.push(x); return x; };
-  const main = photo.composite || photo.original;
+  const lp = it.local;
+  const localMain = lp ? lp.composite || lp.original : null;
+  const hasOrig = it.mode !== 'none';
+  const mine = !cloudOn() || it.author === me().email;
+  const canDelete = mine || me().admin;
   const layer = document.createElement('div');
   layer.className = 'layer';
   const row = (k, v) => (v ? `<div><span>${k}</span><b>${esc(v)}</b></div>` : '');
+  const preview = localMain || it.thumb;
   layer.innerHTML = `
   <header class="top"><button class="icon-btn" data-act="close" aria-label="關閉">✕</button><h1>照片</h1></header>
   <div class="layer-body">
-    <img class="viewer-img" src="${u(main)}" alt="">
+    <img class="viewer-img" src="${preview ? u(preview) : BLANK}" alt="">
     <div class="info">
-      ${row('檔名', photoName(photo))}
-      ${photo.composite ? row('原圖', photoName(photo, 'original')) : ''}
-      ${row('模式', MODES[photo.mode])}
-      ${row('地點', photo.location)}
-      ${row('施作項目', itemText(photo.item, photo.phase))}
-      ${row('備註', photo.note)}
-      ${row('日期', photo.dateText)}
-      ${row('拍攝者', photo.author)}
-      ${row('狀態', STATUS[photo.status])}
+      ${row('檔名', it.name)}
+      ${hasOrig ? row('原圖', it.origName) : ''}
+      ${row('模式', MODES[it.mode])}
+      ${row('地點', it.location)}
+      ${row('施作項目', itemText(it.item, it.phase))}
+      ${row('備註', it.note)}
+      ${row('日期', it.dateText)}
+      ${row('拍攝者', it.authorName)}
+      ${row('狀態', STATUS[it.status])}
+      ${it.status === 'error' ? row('錯誤', it.error) : ''}
     </div>
     <div class="actions">
-      <button class="btn primary" data-act="share-main">分享 / 儲存${photo.composite ? '（加註照片）' : ''}</button>
-      ${photo.composite ? '<button class="btn ghost" data-act="share-orig">分享 / 儲存（原圖）</button>' : ''}
-      <button class="btn ghost danger" data-act="delete">刪除這筆紀錄</button>
+      <button class="btn primary" data-act="share-main">分享 / 儲存${hasOrig ? '（加註照片）' : ''}</button>
+      ${hasOrig ? '<button class="btn ghost" data-act="share-orig">分享 / 儲存（原圖）</button>' : ''}
+      ${canDelete ? '<button class="btn ghost danger" data-act="delete">刪除這筆紀錄</button>' : ''}
     </div>
   </div>`;
   document.body.appendChild(layer);
@@ -578,30 +738,66 @@ function openViewer(photo) {
     document.body.classList.remove('noscroll');
   };
 
-  async function share(blob, name) {
-    const f = new File([blob], name, { type: 'image/jpeg' });
-    if (navigator.canShare?.({ files: [f] })) {
-      try { await navigator.share({ files: [f] }); } catch (err) { if (err.name !== 'AbortError') toast('分享失敗'); }
-    } else {
-      const a = document.createElement('a');
-      a.href = u(f);
-      a.download = name;
-      a.click();
+  // 手機裡沒有大圖時，從雲端抓
+  async function getBlob(kind) {
+    if (kind === 'main' && localMain) return localMain;
+    if (kind === 'original' && lp?.original) return lp.original;
+    if (!cloudOn() || it.status !== 'uploaded') throw new Error('手機內沒有這個檔案');
+    if (!online()) throw new Error('需要網路才能取得雲端檔案');
+    return fetchFile(it.id, kind);
+  }
+
+  if (!localMain && it.status === 'uploaded' && cloudOn() && online()) {
+    getBlob('main').then((b) => { if (layer.isConnected) $('.viewer-img', layer).src = u(b); }).catch(() => {});
+  }
+
+  async function share(kind, name, btn) {
+    const label = btn.textContent;
+    btn.textContent = '準備中⋯';
+    btn.disabled = true;
+    try {
+      const blob = await getBlob(kind);
+      const f = new File([blob], name, { type: 'image/jpeg' });
+      if (navigator.canShare?.({ files: [f] })) {
+        try { await navigator.share({ files: [f] }); } catch (err) { if (err.name !== 'AbortError') toast('分享失敗'); }
+      } else {
+        const a = document.createElement('a');
+        a.href = u(f);
+        a.download = name;
+        a.click();
+      }
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.textContent = label;
+      btn.disabled = false;
     }
   }
 
   layer.addEventListener('click', async (e) => {
-    const act = e.target.closest('[data-act]')?.dataset.act;
+    const btn = e.target.closest('[data-act]');
+    const act = btn?.dataset.act;
     if (act === 'close') close();
-    if (act === 'share-main') share(main, photoName(photo));
-    if (act === 'share-orig') share(photo.original, photoName(photo, 'original'));
+    if (act === 'share-main') share('main', it.name, btn);
+    if (act === 'share-orig') share('original', it.origName, btn);
     if (act === 'delete') {
-      const warn = photo.status !== 'uploaded' ? '這張照片尚未上傳，刪除後無法復原。' : '';
-      if (await dialog({ title: '刪除這筆紀錄？', message: warn || '將從手機刪除這筆紀錄。', okText: '刪除', danger: true })) {
-        await db.del('photos', photo.id);
+      const uploaded = it.status === 'uploaded';
+      const msg = uploaded
+        ? `雲端的照片${hasOrig ? '與原圖' : ''}會移到垃圾桶。${mine ? '' : `這是 ${it.authorName} 拍的照片。`}`
+        : '這張照片尚未上傳，刪除後無法復原。';
+      if (!(await dialog({ title: '刪除這筆紀錄？', message: msg, okText: '刪除', danger: true }))) return;
+      try {
+        if (cloudOn() && (uploaded || lp?.seq != null)) {
+          if (!online()) throw new Error('刪除雲端照片需要網路');
+          await api('deletePhoto', { clientId: it.id });
+        }
+        await db.del('photos', it.id);
+        await db.del('remote', it.id);
         close();
         toast('已刪除');
         route();
+      } catch (err) {
+        toast(err.message);
       }
     }
   });
@@ -609,46 +805,72 @@ function openViewer(photo) {
 
 // ---------- 設定 ----------
 async function viewSettings() {
-  const pending = await countPending();
+  const all = await db.getAll('photos');
+  const pending = all.filter((p) => p.status !== 'uploaded').length;
   let usage = '—';
   let persisted = false;
   try { const est = await navigator.storage.estimate(); usage = `${mb(est.usage)} / ${mb(est.quota)}`; } catch {}
   try { persisted = await navigator.storage.persisted(); } catch {}
-  const paused = store.get('uploadPaused', false);
+  const paused = uploadPaused();
+  const m = me();
 
   app.innerHTML = `
   <header class="top"><button class="icon-btn" data-go="#/" aria-label="返回">‹</button><h1>設定</h1></header>
   <main class="sheet">
-    <p class="group-title">使用者</p>
+    ${cloudOn() ? `
+    <p class="group-title">帳號</p>
     <div class="group">
-      <div><div>拍攝者名稱<small>之後改用 Google 帳號登入</small></div><input id="sName" class="field" value="${esc(store.get('userName', ''))}" placeholder="你的名字"></div>
-    </div>
+      <div><div>${esc(m.name)}<small>${esc(m.email)}</small></div><span class="muted">${m.admin ? '管理者' : '成員'}</span></div>
+      <div><button class="link danger" data-act="logout">登出</button></div>
+    </div>` : ''}
     <p class="group-title">上傳</p>
     <div class="group">
       <div><div>暫停上傳<small>行動網路流量不夠時可先暫停</small></div>
         <label class="switch"><input id="sPause" type="checkbox" ${paused ? 'checked' : ''}><i></i></label></div>
-      <div><div>雲端狀態</div><span class="muted">尚未連接（下一階段）</span></div>
+      <div><div>雲端</div><span class="muted">${cloudOn() ? (online() ? '已連線' : '離線中') : '尚未設定'}</span></div>
       <div><div>尚未上傳</div><b>${pending} 張</b></div>
+      ${cloudOn() && pending ? '<div><button class="link" data-act="syncNow">立即上傳</button></div>' : ''}
     </div>
     <p class="group-title">手機儲存空間</p>
     <div class="group">
       <div><div>已使用 / 可用</div><span class="muted">${usage}</span></div>
       <div><div>防止系統清除資料<small>未上傳照片存在 App 內，請勿刪除 App 或清除瀏覽器資料</small></div><span class="muted">${persisted ? '已啟用' : '未啟用'}</span></div>
     </div>
-    <p class="muted center">工程小白板 v0.1（第一階段：離線拍照）</p>
+    <p class="muted center">工程小白板 v0.2</p>
   </main>`;
 
-  $('#sName').addEventListener('change', (e) => { store.set('userName', e.target.value.trim()); toast('已儲存'); });
-  $('#sPause').addEventListener('change', (e) => { store.set('uploadPaused', e.target.checked); });
-  app.onclick = (e) => {
+  $('#sPause').addEventListener('change', (e) => {
+    store.set('uploadPaused', e.target.checked);
+    if (!e.target.checked) syncNow();
+  });
+  app.onclick = async (e) => {
     const go = e.target.closest('[data-go]');
-    if (go) location.hash = go.dataset.go;
+    if (go) { location.hash = go.dataset.go; return; }
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'syncNow') { syncNow(); toast('開始上傳'); }
+    if (act === 'logout') {
+      const msg = pending ? `手機內還有 ${pending} 張尚未上傳，要等你再次登入後才會上傳。` : '登出後需要邀請碼才能再登入。';
+      if (await dialog({ title: '登出？', message: msg, okText: '登出', danger: true })) {
+        setSession(null);
+        route();
+      }
+    }
   };
 }
 
 // ---------- 啟動 ----------
 window.addEventListener('hashchange', route);
+window.addEventListener('online', () => { syncState.offline = false; syncNow(); updateBanner(); });
+window.addEventListener('offline', updateBanner);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 60000);
+onSync((d) => {
+  updateBanner();
+  if (d.photo) updateTile(d.photo);
+  if (d.auth) { toast('登入已失效，請重新登入'); route(); }
+});
 route();
+syncNow();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch((err) => console.warn('SW 註冊失敗', err));
 }

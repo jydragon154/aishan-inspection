@@ -1,17 +1,22 @@
-// IndexedDB：專案與照片（含尚未上傳的影像檔）都存在手機裡，離線可用。
+// IndexedDB：專案、照片（含尚未上傳的影像檔）、雲端照片清單快取，都存在手機裡，離線可用。
 const DB_NAME = 'construction-whiteboard';
-const VERSION = 1;
+const VERSION = 2;
 let dbPromise;
 
 function open() {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (e) => {
         const d = req.result;
-        d.createObjectStore('projects', { keyPath: 'id' });
-        const photos = d.createObjectStore('photos', { keyPath: 'id' });
-        photos.createIndex('projectId', 'projectId');
+        if (e.oldVersion < 1) {
+          d.createObjectStore('projects', { keyPath: 'id' });
+          d.createObjectStore('photos', { keyPath: 'id' }).createIndex('projectId', 'projectId');
+        }
+        if (e.oldVersion < 2) {
+          // 全組在雲端的照片（含別人拍的）與縮圖快取
+          d.createObjectStore('remote', { keyPath: 'id' }).createIndex('projectId', 'projectId');
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -38,5 +43,5 @@ export const db = {
   get: (store, id) => run(store, 'readonly', (s) => s.get(id)),
   put: (store, value) => run(store, 'readwrite', (s) => s.put(value)),
   del: (store, id) => run(store, 'readwrite', (s) => s.delete(id)),
-  photosOf: (projectId) => run('photos', 'readonly', (s) => s.index('projectId').getAll(projectId)),
+  byProject: (store, projectId) => run(store, 'readonly', (s) => s.index('projectId').getAll(projectId)),
 };
