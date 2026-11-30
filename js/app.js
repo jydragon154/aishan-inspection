@@ -71,8 +71,12 @@ async function updateBanner() {
   let cls = '';
   if (!cloudOn()) txt = `尚未上傳 ${n} 張（尚未設定雲端）`;
   else if (uploadPaused()) { txt = `尚未上傳 ${n} 張（已暫停上傳）`; cls = 'paused'; }
-  else if (syncState.running) txt = `上傳中⋯ 剩 ${n} 張`;
-  else if (!online() || syncState.offline) txt = `尚未上傳 ${n} 張（離線中，連上網路後自動上傳）`;
+  else if (syncState.running) txt = `上傳中${syncState.pct != null ? ` ${syncState.pct}%` : ''}⋯ 剩 ${n} 張，請勿關閉 App`;
+  else if (!online()) txt = `尚未上傳 ${n} 張（離線中，連上網路後自動上傳）`;
+  else if (syncState.offline) {
+    const sec = Math.max(0, Math.round((syncState.retryAt - Date.now()) / 1000));
+    txt = `尚未上傳 ${n} 張（連線不穩${sec ? `，${sec} 秒後重試` : '，稍後重試'}；已傳的部分會接續）`;
+  }
   else if (errors) { txt = `尚未上傳 ${n} 張（${errors} 張上傳失敗，稍後自動重試）`; cls = 'paused'; }
   else txt = `尚未上傳 ${n} 張`;
   el.className = 'banner ' + cls;

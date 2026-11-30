@@ -3,6 +3,32 @@
 // 測試帳號：任何 Gmail，邀請碼 TEST1234；Gmail 以 admin 開頭者為管理者。
 const KEY = 'wb:mockdb';
 const files = new Map(); // 檔案只放記憶體
+const uploads = new Map(); // 直接上傳通道
+// 模擬故障：localStorage['wb:mockFail'] = 'blocked'（直接上傳被擋）｜'flaky'（每 3 段斷一次）｜'old'（後端未更新）
+const failMode = () => localStorage.getItem('wb:mockFail') || '';
+let chunkCalls = 0;
+export const mockStats = { chunks: 0, failed: 0, legacy: 0 };
+
+export async function mockPutChunk(url, chunk, start, total) {
+  await new Promise((r) => setTimeout(r, 30));
+  chunkCalls++;
+  if (!navigator.onLine || failMode() === 'blocked' || (failMode() === 'flaky' && chunkCalls % 3 === 0)) {
+    mockStats.failed++;
+    throw Object.assign(new Error('上傳中斷'), { net: true });
+  }
+  const u = uploads.get(url);
+  if (!u) return { status: 404 };
+  if (start !== u.received) return { status: 400 };
+  u.parts.push(chunk);
+  u.received += chunk.size;
+  mockStats.chunks++;
+  if (u.received < total) return { status: 308 };
+  const blob = new Blob(u.parts, { type: 'image/jpeg' });
+  const data = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(blob); });
+  files.set(u.id + ':' + u.kind, data);
+  uploads.delete(url);
+  return { status: 200, json: { id: 'mockfile-' + u.id + '-' + u.kind } };
+}
 const S = JSON.parse(localStorage.getItem(KEY) || '{"projects":[],"photos":[],"sessions":{}}');
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 const fail = (msg, code = '') => ({ ok: false, error: msg, code });
@@ -75,7 +101,26 @@ const A = {
     const p = photo(req.clientId);
     if (!p) return fail('找不到照片紀錄');
     if (p.author !== me.email) return fail('只能上傳自己拍的照片');
+    mockStats.legacy++;
     files.set(p.id + ':' + req.kind, req.data);
+    p.files[req.kind] = true;
+    if (p.files.main && p.files.thumb && (p.mode === 'none' || p.files.original)) p.status = 'ok';
+    return { done: p.status === 'ok' };
+  },
+  startUpload: (req, me) => {
+    if (failMode() === 'old') return null; // 模擬尚未更新的後端
+    const p = photo(req.clientId);
+    if (!p) return fail('找不到照片紀錄');
+    if (p.author !== me.email) return fail('只能上傳自己拍的照片');
+    if (p.files[req.kind]) return { fileId: 'mockfile-' + p.id + '-' + req.kind };
+    const url = 'mock-upload:' + p.id + ':' + req.kind + ':' + Math.random().toString(36).slice(2);
+    uploads.set(url, { id: p.id, kind: req.kind, total: req.size, received: 0, parts: [] });
+    return { url };
+  },
+  finishUpload: (req, me) => {
+    const p = photo(req.clientId);
+    if (!p) return fail('找不到照片紀錄');
+    if (!files.has(p.id + ':' + req.kind)) return fail('雲端找不到剛上傳的檔案');
     p.files[req.kind] = true;
     if (p.files.main && p.files.thumb && (p.mode === 'none' || p.files.original)) p.status = 'ok';
     return { done: p.status === 'ok' };

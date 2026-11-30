@@ -356,7 +356,8 @@ ACTIONS.register = function (req, me) {
   });
 };
 
-ACTIONS.uploadFile = function (req, me) {
+// 上傳前的共同檢查，回傳照片列、目標檔名與資料夾
+function uploadTarget_(req, me) {
   const row = photoRow_(req.clientId);
   if (!row) fail_('找不到照片紀錄');
   const r = readPhoto_(row);
@@ -364,16 +365,70 @@ ACTIONS.uploadFile = function (req, me) {
   if (r[C['狀態']] === 'deleted') fail_('照片已刪除');
   const col = FILE_COL[req.kind];
   if (!col) fail_('檔案類型錯誤');
-  if (r[C[col]]) return { id: r[C[col]] };
-  const p = getProject_(r[C['專案ID']]);
   const name = req.kind === 'main' ? r[C['檔名']] : req.kind === 'original' ? r[C['原圖檔名']] : req.clientId + '.jpg';
-  const folder = DriveApp.getFolderById(req.kind === 'thumb' ? PROPS.getProperty('THUMB_FOLDER_ID') : p.folderId);
-  const file = folder.createFile(Utilities.newBlob(Utilities.base64Decode(req.data), 'image/jpeg', name));
-  setPhotoCell_(row, col, file.getId());
+  const folderId = req.kind === 'thumb' ? PROPS.getProperty('THUMB_FOLDER_ID') : getProject_(r[C['專案ID']]).folderId;
+  return { row: row, col: col, existing: r[C[col]], name: String(name), folderId: folderId };
+}
+
+// 記錄檔案 ID；三個檔案到齊就標為完成
+function recordFile_(row, col, id) {
+  setPhotoCell_(row, col, id);
   const r2 = readPhoto_(row);
   const done = r2[C['檔案ID']] && r2[C['縮圖ID']] && (modeKey_(r2[C['模式']]) === 'none' || r2[C['原圖ID']]);
   if (done) setPhotoCell_(row, '狀態', 'ok');
-  return { id: file.getId(), done: !!done };
+  return { id: id, done: !!done };
+}
+
+// 舊方式：整個檔案以 base64 送到這裡再存進 Drive（直接上傳失敗時的備援）
+ACTIONS.uploadFile = function (req, me) {
+  const t = uploadTarget_(req, me);
+  if (t.existing) return { id: t.existing };
+  const file = DriveApp.getFolderById(t.folderId).createFile(Utilities.newBlob(Utilities.base64Decode(req.data), 'image/jpeg', t.name));
+  return recordFile_(t.row, t.col, file.getId());
+};
+
+// 新方式：向 Drive 申請「可續傳上傳通道」，手機把檔案分段直接傳到 Drive
+ACTIONS.startUpload = function (req, me) {
+  const t = uploadTarget_(req, me);
+  if (t.existing) return { fileId: t.existing };
+  const size = Number(req.size);
+  if (!(size > 0)) fail_('檔案大小錯誤');
+  const headers = {
+    Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+    'X-Upload-Content-Type': 'image/jpeg',
+    'X-Upload-Content-Length': String(size),
+  };
+  // 帶上 App 的網域，Drive 才允許手機瀏覽器直接上傳
+  if (/^https?:\/\/[\w.-]+(:\d+)?$/.test(String(req.origin || ''))) headers.Origin = req.origin;
+  const res = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id', {
+    method: 'post',
+    contentType: 'application/json; charset=UTF-8',
+    headers: headers,
+    payload: JSON.stringify({ name: t.name, parents: [t.folderId], mimeType: 'image/jpeg' }),
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) fail_('無法建立上傳通道（' + res.getResponseCode() + '）：' + res.getContentText().slice(0, 200));
+  const h = res.getAllHeaders();
+  const url = h.Location || h.location;
+  if (!url) fail_('無法建立上傳通道');
+  return { url: url };
+};
+
+// 直接上傳完成後登記檔案；手機讀不到檔案 ID 時依檔名在資料夾中尋找
+ACTIONS.finishUpload = function (req, me) {
+  const t = uploadTarget_(req, me);
+  if (t.existing) return { id: t.existing };
+  let id = String(req.fileId || '');
+  if (!id) {
+    const it = DriveApp.getFolderById(t.folderId).getFilesByName(t.name);
+    while (it.hasNext()) {
+      const f = it.next();
+      if (!f.isTrashed()) { id = f.getId(); break; }
+    }
+  }
+  if (!id) fail_('雲端找不到剛上傳的檔案');
+  if (DriveApp.getFileById(id).getName() !== t.name) fail_('上傳的檔案名稱不符');
+  return recordFile_(t.row, t.col, id);
 };
 
 ACTIONS.photos = function (req) {
