@@ -4,21 +4,26 @@
 export const FONT = '"PingFang TC","Noto Sans TC","Noto Sans CJK TC","Microsoft JhengHei",sans-serif';
 
 // 白板位置：x、y 為左上角佔照片寬高的比例；w 為白板寬佔照片短邊的比例
-export const DEFAULT_BOARD = { x: 0.02, y: 1, w: 0.55 };
+export const DEFAULT_BOARD = { x: 0.02, y: 1, w: 0.62 };
 
+// 監造單位一列：左邊單位名稱，右邊簽名圖
 const ROWS = [
   ['工程名稱', 'project'],
-  ['地點位置', 'location'],
-  ['施作項目', 'itemText'],
-  ['備註', 'note'],
-  ['日期', 'dateText'],
+  ['查驗項目', 'item'],
+  ['查驗位置', 'location'],
+  ['查驗結果', 'resultText'],
+  ['監造單位', 'unit'],
+  ['查驗日期', 'dateText'],
 ];
+
+export const RESULTS = ['抽查符合', '抽查不符合'];
+export const DEFAULT_UNIT = '艾山工程顧問有限公司';
 
 const pad2 = (n) => String(n).padStart(2, '0');
 export const fmtDate = (d) => `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
 export const fmtDateCompact = (d) => `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
-export const itemText = (item, phase) =>
-  item ? (phase ? `${item}（${phase}）` : item) : phase ? `（${phase}）` : '';
+// 勾選＋自填 →「抽查不符合：鋼筋間距不足」；只有其中一項就只顯示那一項
+export const resultText = (pick, text) => (pick && text ? `${pick}：${text}` : pick || text || '');
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -45,49 +50,111 @@ function wrap(ctx, text, maxW, maxLines = 3) {
 
 export function layoutBoard(ctx, W, H, board, data) {
   const short = Math.min(W, H);
-  const bw = Math.min(W, clamp(board.w, 0.25, 1) * short);
-  const fs = bw * 0.05;
+  const bw = Math.min(W, clamp(board.w, 0.3, 1) * short);
+  const fs = bw * 0.045;
+  const ft = fs * 0.55; // 鋁框寬度
+  const m = fs * 0.45; // 框內白邊
   const padX = fs * 0.5;
   const padY = fs * 0.38;
   const lh = fs * 1.3;
   const labelW = fs * 4 + padX * 2;
+  const tableW = bw - 2 * (ft + m);
+  const valueW = tableW - labelW;
   ctx.font = `${fs}px ${FONT}`;
   const rows = ROWS.map(([label, key]) => {
-    const lines = wrap(ctx, String(data[key] ?? ''), bw - labelW - padX * 2);
+    if (key === 'unit') {
+      const lines = wrap(ctx, String(data.unit ?? ''), valueW * 0.5 - padX * 1.5, 2);
+      const h = Math.max(lines.length * lh, fs * 2.4) + padY * 2;
+      return { label, lines, h, sig: true };
+    }
+    const lines = wrap(ctx, String(data[key] ?? ''), valueW - padX * 2);
     return { label, lines, h: lines.length * lh + padY * 2 };
   });
-  const bh = rows.reduce((s, r) => s + r.h, 0);
+  const tableH = rows.reduce((s, r) => s + r.h, 0);
+  const bh = tableH + 2 * (ft + m);
   const x = clamp(board.x * W, 0, Math.max(0, W - bw));
   const y = clamp(board.y * H, 0, Math.max(0, H - bh));
-  return { x, y, w: bw, h: bh, fs, padX, padY, lh, labelW, rows };
+  return { x, y, w: bw, h: bh, fs, ft, m, padX, padY, lh, labelW, tableW, valueW, tableH, rows, sig: data.sig || null };
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// 簽名圖等比例縮放、置中放進指定範圍
+function drawSig(ctx, img, x, y, w, h) {
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+  if (!iw || !ih) return;
+  const s = Math.min(w / iw, h / ih);
+  const dw = iw * s, dh = ih * s;
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
 }
 
 function drawBoard(ctx, L) {
-  const { x, y, w, h, fs, padX, padY, lh, labelW, rows } = L;
+  const { x, y, w, h, fs, ft, m, padX, padY, lh, labelW, tableW, valueW, tableH, rows, sig } = L;
   const off = (lh - fs) / 2;
   ctx.save();
   ctx.textBaseline = 'top';
-  ctx.fillStyle = 'rgba(255,255,255,0.96)';
-  ctx.fillRect(x, y, w, h);
-  ctx.fillStyle = '#e4ece6';
-  ctx.fillRect(x, y, labelW, h);
-  ctx.strokeStyle = '#1f3a33';
-  ctx.lineWidth = Math.max(1, fs * 0.07);
-  let cy = y;
+
+  // 鋁框（上亮下暗的金屬感）
+  const g = ctx.createLinearGradient(0, y, 0, y + h);
+  g.addColorStop(0, '#f3f4f5');
+  g.addColorStop(0.5, '#bfc4c9');
+  g.addColorStop(1, '#e6e8ea');
+  roundRect(ctx, x, y, w, h, ft * 1.3);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.lineWidth = Math.max(1, fs * 0.05);
+  ctx.strokeStyle = '#8a9096';
+  ctx.stroke();
+
+  // 白板面
+  roundRect(ctx, x + ft, y + ft, w - ft * 2, h - ft * 2, ft * 0.35);
+  ctx.fillStyle = '#fdfdfd';
+  ctx.fill();
+  ctx.strokeStyle = '#9ca2a8';
+  ctx.stroke();
+
+  // 四角護角
+  const cs = ft * 2.1;
+  ctx.fillStyle = '#41464c';
+  [[x, y], [x + w - cs, y], [x, y + h - cs], [x + w - cs, y + h - cs]].forEach(([cx, cy]) => {
+    roundRect(ctx, cx, cy, cs, cs, cs * 0.35);
+    ctx.fill();
+  });
+
+  // 表格
+  const tx = x + ft + m;
+  const ty = y + ft + m;
+  ctx.strokeStyle = '#2e3a46';
+  ctx.lineWidth = Math.max(1, fs * 0.06);
+  let cy = ty;
   rows.forEach((r, i) => {
     if (i > 0) {
-      ctx.beginPath(); ctx.moveTo(x, cy); ctx.lineTo(x + w, cy); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(tx, cy); ctx.lineTo(tx + tableW, cy); ctx.stroke();
     }
-    ctx.fillStyle = '#1f3a33';
+    ctx.fillStyle = '#1d2730';
     ctx.font = `600 ${fs}px ${FONT}`;
-    ctx.fillText(r.label, x + padX, cy + padY + off);
+    ctx.fillText(r.label, tx + padX, cy + (r.h - lh) / 2 + off);
     ctx.fillStyle = '#111';
     ctx.font = `${fs}px ${FONT}`;
-    r.lines.forEach((ln, j) => ctx.fillText(ln, x + labelW + padX, cy + padY + j * lh + off));
+    const textTop = cy + (r.h - r.lines.length * lh) / 2;
+    r.lines.forEach((ln, j) => ctx.fillText(ln, tx + labelW + padX, textTop + j * lh + off));
+    if (r.sig && sig) {
+      const sx = tx + labelW + valueW * 0.5;
+      drawSig(ctx, sig, sx, cy + padY * 0.6, valueW * 0.5 - padX * 0.6, r.h - padY * 1.2);
+    }
     cy += r.h;
   });
-  ctx.beginPath(); ctx.moveTo(x + labelW, y); ctx.lineTo(x + labelW, y + h); ctx.stroke();
-  ctx.strokeRect(x, y, w, h);
+  ctx.beginPath(); ctx.moveTo(tx + labelW, ty); ctx.lineTo(tx + labelW, ty + tableH); ctx.stroke();
+  ctx.strokeRect(tx, ty, tableW, tableH);
   ctx.restore();
 }
 
@@ -133,7 +200,7 @@ export function renderComposite(img, mode, board, data, maxLong) {
   return c;
 }
 
-export const canvasToBlob = (c, quality = 0.9) =>
+export const canvasToBlob = (c, quality = 0.9, type = 'image/jpeg') =>
   new Promise((resolve, reject) =>
-    c.toBlob((b) => (b ? resolve(b) : reject(new Error('影像轉檔失敗'))), 'image/jpeg', quality)
+    c.toBlob((b) => (b ? resolve(b) : reject(new Error('影像轉檔失敗'))), type, quality)
   );

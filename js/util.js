@@ -1,11 +1,14 @@
 export const $ = (s, el = document) => el.querySelector(s);
 
+// 設定值名稱開頭：與同網域的工程小白板（wb:）分開，避免互相覆蓋
+const PREFIX = 'ai:';
+
 export const store = {
   get(k, d) {
-    try { const v = localStorage.getItem('wb:' + k); return v == null ? d : JSON.parse(v); } catch { return d; }
+    try { const v = localStorage.getItem(PREFIX + k); return v == null ? d : JSON.parse(v); } catch { return d; }
   },
-  set(k, v) { localStorage.setItem('wb:' + k, JSON.stringify(v)); },
-  del(k) { localStorage.removeItem('wb:' + k); },
+  set(k, v) { localStorage.setItem(PREFIX + k, JSON.stringify(v)); },
+  del(k) { localStorage.removeItem(PREFIX + k); },
 };
 
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);

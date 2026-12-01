@@ -1,6 +1,6 @@
 // IndexedDB：專案、照片（含尚未上傳的影像檔）、雲端照片清單快取，都存在手機裡，離線可用。
-const DB_NAME = 'construction-whiteboard';
-const VERSION = 2;
+const DB_NAME = 'aishan-inspection';
+const VERSION = 3;
 let dbPromise;
 
 function open() {
@@ -16,6 +16,10 @@ function open() {
         if (e.oldVersion < 2) {
           // 全組在雲端的照片（含別人拍的）與縮圖快取
           d.createObjectStore('remote', { keyPath: 'id' }).createIndex('projectId', 'projectId');
+        }
+        if (e.oldVersion < 3) {
+          // 我的簽名（最多 5 個，與雲端同步）
+          d.createObjectStore('sigs', { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);

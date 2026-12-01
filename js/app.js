@@ -1,7 +1,10 @@
 import { db } from './db.js';
 import {
-  DEFAULT_BOARD, drawOverlay, renderComposite, canvasToBlob, fmtDate, fmtDateCompact, itemText,
+  DEFAULT_BOARD, drawOverlay, renderComposite, canvasToBlob, fmtDate, fmtDateCompact, resultText, RESULTS, DEFAULT_UNIT,
 } from './render.js';
+import { parseAddress, formatAddress, sameCity } from './addr.js';
+import { chooseSignature } from './sign.js';
+import { syncSigs } from './sigs.js';
 import { $, store, uid, esc, isoDate, safeName, mb, toast, dialog, choose, blobToBase64, toStored, asBlob } from './util.js';
 import { api, cloudOn, session, setSession, isNetErr } from './api.js';
 import {
@@ -14,11 +17,12 @@ const MODES = { board: '白板', time: '僅時間', none: '不加註' };
 const MODE_HINTS = {
   board: '拍照後填寫白板內容，白板會燒進照片，另存一張原圖',
   time: '拍照後在右下角印上日期，另存一張原圖',
-  none: '照片不加任何文字，只需選擇地點（用於檔名）',
+  none: '照片不加任何文字，只需選擇查驗位置（用於檔名）',
 };
-const PHASES = ['施工前', '施工中', '施工後'];
+const APP_NAME = '艾山工程顧問有限公司-監造查驗';
+const SHORT_NAME = '艾山監造查驗';
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
-const APP_VERSION = 'v0.7'; // 發佈新版時與 sw.js 的 CACHE 一起更新
+const APP_VERSION = 'v1.0'; // 發佈新版時與 sw.js 的 CACHE 一起更新
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
 const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const state = { manage: false, showArchived: false, urls: [], view: '' };
@@ -113,7 +117,7 @@ async function route() {
 // ---------- 登入 ----------
 function viewLogin() {
   app.innerHTML = `
-  <header class="top"><h1>工程小白板</h1></header>
+  <header class="top"><h1>${SHORT_NAME}</h1></header>
   <main class="sheet">
     <div class="login">
       <img src="icons/icon-192.png" alt="" width="72" height="72">
@@ -143,6 +147,7 @@ function viewLogin() {
       location.hash = '#/';
       route();
       syncNow();
+      syncSigs();
     } catch (e) {
       toast(e.message);
       btn.disabled = false;
@@ -189,7 +194,7 @@ async function viewProjects(fresh = false) {
   app.innerHTML = `
   <header class="top"><h1>我的專案</h1><button class="icon-btn" data-go="#/settings" aria-label="設定">⚙</button></header>
   <div id="syncBanner" class="banner" hidden></div>
-  <main class="sheet">
+  <main class="sheet has-brand">
     <div class="row-head">
       <span class="muted">${active.length} 個專案</span>
       <div class="head-actions">
@@ -201,7 +206,8 @@ async function viewProjects(fresh = false) {
     ${archived.length ? `
       <button class="link sub" data-act="toggleArchived">${state.showArchived ? '▾' : '▸'} 已封存（${archived.length}）</button>
       ${state.showArchived ? `<div class="list archived">${archived.map((p) => projectCard(p, stats[p.id], true)).join('')}</div>` : ''}` : ''}
-  </main>`;
+  </main>
+  <footer class="brand"><span class="brand-logo"><img src="icons/logo.png" alt=""></span><span>${APP_NAME}</span></footer>`;
   updateBanner();
 
   app.onclick = async (e) => {
@@ -276,12 +282,12 @@ async function viewProjects(fresh = false) {
 // ---------- 專案頁 ----------
 const fromLocal = (p) => ({
   id: p.id, local: p, name: photoName(p), origName: photoName(p, 'original'), status: p.status, thumb: asBlob(p.thumb),
-  mode: p.mode, location: p.location, item: p.item, phase: p.phase, note: p.note, dateText: p.dateText,
+  mode: p.mode, location: p.location, item: p.item, result: p.result, unit: p.unit, signer: p.signer, dateText: p.dateText,
   author: p.author, authorName: p.authorName || p.author, shotAt: p.shotAt, createdAt: p.createdAt, error: p.error,
 });
 const fromRemote = (r) => ({
   id: r.id, remote: r, name: r.name, origName: r.origName, status: 'uploaded', thumb: asBlob(r.thumb), mode: r.mode,
-  location: r.location, item: r.item, phase: r.phase, note: r.note, dateText: fmtDate(new Date(r.shotAt)),
+  location: r.location, item: r.item, result: r.result, unit: r.unit, signer: r.signer, dateText: fmtDate(new Date(r.shotAt)),
   author: r.author, authorName: r.authorName, shotAt: r.shotAt, createdAt: r.shotAt,
 });
 
@@ -336,7 +342,13 @@ async function viewProject(id, fresh = false) {
     const m = e.target.closest('[data-mode]');
     if (m) { store.set('mode:' + id, m.dataset.mode); viewProject(id, true); return; }
     const tile = e.target.closest('[data-photo]');
-    if (tile) { openViewer(items.find((x) => x.id === tile.dataset.photo)); return; }
+    if (tile) {
+      // 用手機內最新的狀態（上傳可能在畫面顯示後才完成）
+      const it = items.find((x) => x.id === tile.dataset.photo);
+      if (it?.local) db.get('photos', it.id).then((lp) => openViewer(lp ? { ...fromLocal(lp), thumb: it.thumb } : it));
+      else openViewer(it);
+      return;
+    }
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'shoot') $('#cameraInput').click();
     if (act === 'pick') $('#pickInput').click();
@@ -369,7 +381,10 @@ async function openEditor(projectId, file, mode) {
   try { loaded = await loadImage(file); } catch { toast('無法讀取這張照片'); return; }
   const { img, url: imgUrl } = loaded;
   const isBoard = mode === 'board';
-  const fields = { location: '', item: '', phase: '', note: '', ...store.get('fields:' + projectId, {}) };
+  const fields = { location: '', item: '', pick: '', resText: '', unit: DEFAULT_UNIT, ...store.get('fields:' + projectId, {}) };
+  // 簽名保留到下一張，直到「清除重填」或改簽
+  let sigData = isBoard ? store.get('curSig', '') : '';
+  let sigImg = null;
   const board = { ...DEFAULT_BOARD, ...store.get('board:' + projectId, {}) };
   const shotAt = new Date(file.lastModified > 0 ? file.lastModified : Date.now());
   const chips = (list) => list.map((v) => `<button class="chip" data-chip="${esc(v)}">${esc(v)}</button>`).join('');
@@ -391,9 +406,12 @@ async function openEditor(projectId, file, mode) {
       <p class="hint center">拖曳白板可移動位置；拉右下角圓點或下方滑桿可調整大小</p>
       <div class="size-row"><span>白板大小</span><input id="bsize" type="range" min="25" max="100" value="${Math.round(board.w * 100)}"></div>` : ''}
     <div class="form">
-      ${isBoard ? `<div class="kv"><span>工程名稱</span><b>${esc(project.name)}</b></div>` : ''}
-      <label for="fLoc">地點位置 <em>必填</em></label>
-      <input id="fLoc" class="field" autocomplete="off" value="${esc(fields.location)}" placeholder="${isBoard ? '例如：二樓、A棟大門' : '選擇最近的地點或輸入新地點'}">
+      ${isBoard ? `<div class="kv"><span>工程名稱</span><b>${esc(project.name)}</b></div>
+        <label for="fItem">查驗項目</label>
+        <input id="fItem" class="field" autocomplete="off" value="${esc(fields.item)}" placeholder="例如：底版鋼筋間距">
+        ${recentItems.length ? `<div class="chips" data-for="fItem">${chips(recentItems)}</div>` : ''}` : ''}
+      <label for="fLoc">查驗位置 <em>必填</em></label>
+      <input id="fLoc" class="field" autocomplete="off" value="${esc(fields.location)}" placeholder="${isBoard ? '例如：基礎A區、二樓' : '選擇最近的查驗位置或輸入新位置'}">
       ${recentLocs.length ? `<div class="chips" data-for="fLoc">${chips(recentLocs)}</div>` : ''}
       <div class="tools">
         <button class="tool" data-act="gps">📍 GPS 座標</button>
@@ -401,15 +419,21 @@ async function openEditor(projectId, file, mode) {
         <button class="tool" data-act="nearby" ${cloudTools ? '' : 'disabled'}>🗺 附近地名</button>
       </div>
       ${isBoard ? `
-        <label for="fItem">施作項目</label>
-        <input id="fItem" class="field" autocomplete="off" value="${esc(fields.item)}" placeholder="例如：柱筋查驗">
-        ${recentItems.length ? `<div class="chips" data-for="fItem">${chips(recentItems)}</div>` : ''}
-        <div class="seg small" id="phaseSeg">${PHASES.map((ph) => `<button data-phase="${ph}" class="${fields.phase === ph ? 'on' : ''}">${ph}</button>`).join('')}</div>
-        <label for="fNote">備註</label>
-        <textarea id="fNote" class="field" rows="2" placeholder="選填">${esc(fields.note)}</textarea>` : ''}
-      <label for="fDate">日期</label>
+        <label>查驗結果</label>
+        <div class="seg small" id="resSeg">${RESULTS.map((r) => `<button data-pick="${r}" class="${fields.pick === r ? 'on' : ''}">${r}</button>`).join('')}</div>
+        <input id="fRes" class="field mt" autocomplete="off" value="${esc(fields.resText)}" placeholder="自填（選填），例如：鋼筋間距不足">
+        <label for="fUnit">監造單位</label>
+        <input id="fUnit" class="field" autocomplete="off" value="${esc(fields.unit)}" placeholder="${DEFAULT_UNIT}">
+        <div class="sig-box">
+          <div class="sig-show"><img id="sigShow" alt="簽名" hidden><span id="sigNone" class="muted">尚未簽名</span></div>
+          <div class="sig-btns">
+            <button class="tool" data-act="sign">✍ 簽名</button>
+            <button class="tool" data-act="unsign">清除簽名</button>
+          </div>
+        </div>` : ''}
+      <label for="fDate">查驗日期</label>
       <input id="fDate" class="field" type="date" value="${isoDate(shotAt)}">
-      <p class="hint">提示：可按鍵盤上的麥克風用語音輸入。門牌辨識、附近地名需要網路。</p>
+      <p class="hint">提示：可按鍵盤上的麥克風用語音輸入。門牌辨識、附近地名需要網路；門牌沒有區名時會用 GPS 補上。</p>
       ${isBoard ? '<button class="btn ghost block" data-act="clear">清除重填</button>' : ''}
     </div>
   </div>`;
@@ -418,7 +442,7 @@ async function openEditor(projectId, file, mode) {
 
   const cv = $('#pv', layer);
   const ctx = cv.getContext('2d');
-  const fLoc = $('#fLoc', layer), fItem = $('#fItem', layer), fNote = $('#fNote', layer), fDate = $('#fDate', layer);
+  const fLoc = $('#fLoc', layer), fItem = $('#fItem', layer), fRes = $('#fRes', layer), fUnit = $('#fUnit', layer), fDate = $('#fDate', layer);
   const bsize = $('#bsize', layer);
   let base; // 縮小後的預覽底圖
   let rect = null; // 目前白板範圍（畫布像素）
@@ -430,11 +454,36 @@ async function openEditor(projectId, file, mode) {
   };
   const getData = () => ({
     project: project.name,
+    item: fItem?.value.trim() || '',
     location: fLoc.value.trim(),
-    itemText: itemText(fItem?.value.trim() || '', fields.phase),
-    note: fNote?.value.trim() || '',
+    resultText: resultText(fields.pick, fRes?.value.trim() || ''),
+    unit: fUnit?.value.trim() || '',
     dateText: fmtDate(getDate()),
+    sig: sigData ? sigImg : null,
   });
+
+  // 換簽名：先載入圖片再重畫
+  async function setSig(data) {
+    sigData = data || '';
+    sigImg = null;
+    if (sigData) {
+      try {
+        sigImg = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error('簽名圖無法讀取'));
+          im.src = sigData;
+        });
+      } catch { sigData = ''; }
+    }
+    const show = $('#sigShow', layer);
+    if (show) {
+      show.hidden = !sigData;
+      if (sigData) show.src = sigData;
+      $('#sigNone', layer).hidden = !!sigData;
+    }
+    draw();
+  }
 
   function draw() {
     if (!base) return;
@@ -476,6 +525,7 @@ async function openEditor(projectId, file, mode) {
   }
   sizeCanvas();
   window.addEventListener('resize', sizeCanvas);
+  if (sigData) setSig(sigData);
 
   // 拖曳與縮放白板
   let drag = null;
@@ -540,7 +590,7 @@ async function openEditor(projectId, file, mode) {
   async function save() {
     if (busy) return;
     const loc = fLoc.value.trim();
-    if (!loc) { toast('請填寫地點位置'); fLoc.focus(); return; }
+    if (!loc) { toast('請填寫查驗位置'); fLoc.focus(); return; }
     busy = true;
     const btn = $('[data-act="save"]', layer);
     btn.disabled = true;
@@ -552,15 +602,17 @@ async function openEditor(projectId, file, mode) {
       const thumb = await canvasToBlob(renderComposite(img, mode, board, data, 480), 0.8);
       const original = new Blob([file], { type: file.type || 'image/jpeg' });
       const item = fItem?.value.trim() || '';
-      const note = fNote?.value.trim() || '';
+      const resText = fRes?.value.trim() || '';
+      const unit = fUnit?.value.trim() || '';
       await db.put('photos', {
         id: uid(),
         projectId,
         mode,
         location: loc,
         item,
-        phase: isBoard ? fields.phase : '',
-        note,
+        result: isBoard ? data.resultText : '',
+        unit: isBoard ? unit : '',
+        signer: isBoard && sigData ? me().name || me().email || '' : '',
         dateText: data.dateText,
         shotAt: date.getTime(),
         createdAt: Date.now(),
@@ -581,7 +633,12 @@ async function openEditor(projectId, file, mode) {
       fresh.recentItems = bump(fresh.recentItems, item);
       await db.put('projects', fresh);
       // 保留欄位到下一張
-      store.set('fields:' + projectId, isBoard ? { location: loc, item, phase: fields.phase, note } : { ...fields, location: loc });
+      if (isBoard) {
+        store.set('fields:' + projectId, { location: loc, item, pick: fields.pick, resText, unit });
+        store.set('curSig', sigData);
+      } else {
+        store.set('fields:' + projectId, { ...fields, location: loc });
+      }
       navigator.storage?.persist?.();
       close();
       toast('已儲存，等待上傳');
@@ -608,6 +665,8 @@ async function openEditor(projectId, file, mode) {
       const label = btn.textContent;
       btn.textContent = '辨識中⋯';
       btn.disabled = true;
+      // 同時開始定位：門牌上沒有區名時用 GPS 補
+      const pos = getPosition();
       try {
         const { img: pimg, url } = await loadImage(f);
         const small = renderComposite(pimg, 'none', null, {}, 1600);
@@ -615,10 +674,24 @@ async function openEditor(projectId, file, mode) {
         const { text } = await api('ocr', { data: await blobToBase64(await canvasToBlob(small, 0.85)) }, 60000);
         const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
         if (!lines.length) { toast('沒有辨識到文字，請靠近門牌再拍一次'); return; }
-        const joined = lines.join('');
-        const addrLike = lines.filter((l) => /[路街巷弄號段里村鄰樓]/.test(l));
-        const options = [...new Set([joined, addrLike.join(''), ...lines])].filter(Boolean).slice(0, 10);
-        const pick = await choose('辨識結果', options, '選一個當作地點，之後還可以再修改');
+        const a = parseAddress(text);
+        let note = '';
+        if (a.road && !a.district) {
+          btn.textContent = '補區名中⋯';
+          const p = await pos;
+          try {
+            const r = p ? await api('district', { lat: p.coords.latitude, lng: p.coords.longitude }, 30000) : null;
+            if (r?.district && (!a.city || !r.city || sameCity(a.city, r.city))) {
+              a.district = r.district;
+              if (!a.city) a.city = r.city || '';
+            } else note = p ? '門牌上沒有區名，GPS 也查不到' : '門牌上沒有區名，無法取得定位補上';
+          } catch (e) {
+            note = '門牌上沒有區名，GPS 補區名失敗：' + e.message;
+          }
+        }
+        const addr = formatAddress(a);
+        const options = [...new Set([addr, ...lines])].filter(Boolean).slice(0, 10);
+        const pick = await choose('辨識結果', options, `${addr ? '第一項是組好的地址。' : ''}選一個當作查驗位置，之後還可以再修改${note ? `（${note}）` : ''}`);
         if (pick) { fLoc.value = pick; draw(); }
       } catch (e) {
         toast(e.message);
@@ -628,6 +701,13 @@ async function openEditor(projectId, file, mode) {
       }
     };
     inp.click();
+  }
+
+  function getPosition() {
+    return new Promise((resolve) => {
+      if (!navigator.geolocation) { resolve(null); return; }
+      navigator.geolocation.getCurrentPosition(resolve, () => resolve(null), { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+    });
   }
 
   // 附近地名：GPS 定位後查詢地址與附近地標
@@ -665,10 +745,10 @@ async function openEditor(projectId, file, mode) {
       draw();
       return;
     }
-    const ph = e.target.closest('[data-phase]');
-    if (ph) {
-      fields.phase = fields.phase === ph.dataset.phase ? '' : ph.dataset.phase;
-      layer.querySelectorAll('[data-phase]').forEach((b) => b.classList.toggle('on', b.dataset.phase === fields.phase));
+    const pk = e.target.closest('[data-pick]');
+    if (pk) {
+      fields.pick = fields.pick === pk.dataset.pick ? '' : pk.dataset.pick;
+      layer.querySelectorAll('[data-pick]').forEach((b) => b.classList.toggle('on', b.dataset.pick === fields.pick));
       draw();
       return;
     }
@@ -677,16 +757,21 @@ async function openEditor(projectId, file, mode) {
     if (act === 'save') save();
     if (act === 'plate') plate(btn);
     if (act === 'nearby') nearby(btn);
+    if (act === 'sign') {
+      const v = await chooseSignature();
+      if (v != null) setSig(v);
+    }
+    if (act === 'unsign') setSig('');
     if (act === 'cancel') {
       if (await dialog({ title: '放棄這張照片？', message: '照片尚未儲存，離開後不會保留。', okText: '放棄', danger: true })) close();
     }
     if (act === 'clear') {
       fLoc.value = '';
       if (fItem) fItem.value = '';
-      if (fNote) fNote.value = '';
-      fields.phase = '';
-      layer.querySelectorAll('[data-phase]').forEach((b) => b.classList.remove('on'));
-      draw();
+      if (fRes) fRes.value = '';
+      fields.pick = '';
+      layer.querySelectorAll('[data-pick]').forEach((b) => b.classList.remove('on'));
+      setSig('');
       fLoc.focus();
     }
     if (act === 'gps') {
@@ -726,10 +811,12 @@ function openViewer(it) {
       ${row('檔名', it.name)}
       ${hasOrig ? row('原圖', it.origName) : ''}
       ${row('模式', MODES[it.mode])}
-      ${row('地點', it.location)}
-      ${row('施作項目', itemText(it.item, it.phase))}
-      ${row('備註', it.note)}
-      ${row('日期', it.dateText)}
+      ${row('查驗位置', it.location)}
+      ${row('查驗項目', it.item)}
+      ${row('查驗結果', it.result)}
+      ${row('監造單位', it.unit)}
+      ${row('簽名人', it.signer)}
+      ${row('查驗日期', it.dateText)}
       ${row('拍攝者', it.authorName)}
       ${row('狀態', STATUS[it.status])}
       ${it.status === 'error' ? row('錯誤', it.error) : ''}
@@ -852,7 +939,7 @@ async function viewSettings() {
       <div class="log">${esc([...uploadLog()].reverse().join('\n')) || '（尚無紀錄）'}</div>
       <div><button class="link" data-act="copyLog">複製紀錄</button><button class="link" data-act="clearLog">清除</button></div>
     </div>` : ''}
-    <p class="muted center">工程小白板 ${APP_VERSION}<br><small>${esc((navigator.userAgent.match(/(iPhone OS|Android|CPU OS) [\d_.]+/) || [''])[0].replace(/_/g, '.'))}</small></p>
+    <p class="muted center">${APP_NAME} ${APP_VERSION}<br><small>${esc((navigator.userAgent.match(/(iPhone OS|Android|CPU OS) [\d_.]+/) || [''])[0].replace(/_/g, '.'))}</small></p>
   </main>`;
 
   $('#sPause').addEventListener('change', (e) => {
@@ -865,7 +952,7 @@ async function viewSettings() {
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'syncNow') { syncNow(); toast('開始上傳'); }
     if (act === 'copyLog') {
-      const text = `工程小白板 ${APP_VERSION}\n${navigator.userAgent}\n${uploadLog().join('\n')}`;
+      const text = `${SHORT_NAME} ${APP_VERSION}\n${navigator.userAgent}\n${uploadLog().join('\n')}`;
       try { await navigator.clipboard.writeText(text); toast('已複製，可貼到 LINE 傳給管理者'); } catch { toast('無法複製，請改用截圖'); }
     }
     if (act === 'clearLog') { clearUploadLog(); viewSettings(); }
@@ -873,6 +960,7 @@ async function viewSettings() {
       const msg = pending ? `手機內還有 ${pending} 張尚未上傳，要等你再次登入後才會上傳。` : '登出後需要邀請碼才能再登入。';
       if (await dialog({ title: '登出？', message: msg, okText: '登出', danger: true })) {
         setSession(null);
+        store.del('curSig');
         route();
       }
     }

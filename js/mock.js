@@ -1,11 +1,11 @@
 // 模擬雲端（僅供測試）：規則與 apps-script/Code.gs 相同。
-// 啟用：在瀏覽器主控台執行 localStorage['wb:mock']='true' 後重新整理。
+// 啟用：在瀏覽器主控台執行 localStorage['ai:mock']='true' 後重新整理。
 // 測試帳號：任何 Gmail，邀請碼 TEST1234；Gmail 以 admin 開頭者為管理者。
-const KEY = 'wb:mockdb';
+const KEY = 'ai:mockdb';
 const files = new Map(); // 檔案只放記憶體
 const uploads = new Map(); // 直接上傳通道
-// 模擬故障：localStorage['wb:mockFail'] = 'blocked'（直接上傳被擋）｜'flaky'（每 3 段斷一次）｜'old'（後端未更新）
-const failMode = () => localStorage.getItem('wb:mockFail') || '';
+// 模擬故障：localStorage['ai:mockFail'] = 'blocked'（直接上傳被擋）｜'flaky'（每 3 段斷一次）｜'old'（後端未更新）
+const failMode = () => localStorage.getItem('ai:mockFail') || '';
 let chunkCalls = 0;
 export const mockStats = { chunks: 0, failed: 0, legacy: 0, calls: {} };
 
@@ -36,7 +36,8 @@ export async function mockPutChunk(url, chunk, start, total, timeoutMs = 25000) 
   uploads.delete(url);
   return { status: 200, json: { id: 'mockfile-' + u.id + '-' + u.kind } };
 }
-const S = JSON.parse(localStorage.getItem(KEY) || '{"projects":[],"photos":[],"sessions":{}}');
+const S = JSON.parse(localStorage.getItem(KEY) || '{"projects":[],"photos":[],"sessions":{},"sigs":[]}');
+S.sigs ||= [];
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 const fail = (msg, code = '') => ({ ok: false, error: msg, code });
 const safe = (s) => String(s || '').trim().replace(/[\\/:*?"<>|\r\n\t]/g, '_').slice(0, 60) || '未命名地點';
@@ -155,7 +156,7 @@ const A = {
   photos: (req) => ({
     photos: S.photos.filter((x) => x.projectId === req.projectId && x.status === 'ok').map((x) => ({
       id: x.id, seq: x.seq, name: x.name, origName: x.origName, location: x.location, mode: x.mode, item: x.item,
-      phase: x.phase, note: x.note, author: x.author, authorName: x.author.split('@')[0], shotAt: x.shotAt,
+      result: x.result, unit: x.unit, signer: x.signer, author: x.author, authorName: x.author.split('@')[0], shotAt: x.shotAt,
     })),
   }),
   file: (req) => {
@@ -169,6 +170,25 @@ const A = {
     p.status = 'deleted';
     return {};
   },
-  ocr: () => ({ text: '臺中市西屯區\n文心路三段\n241號\n3F' }),
-  nearby: () => ({ address: '臺中市西屯區文心路三段241號', places: ['文心森林公園', '惠中國小', '市政路口'] }),
+  // 模擬門牌：localStorage['ai:mockPlate'] = 'L1'｜'L2'（L2 門牌上沒有區名，會用 GPS 補）
+  ocr: () => ({
+    text: localStorage.getItem('ai:mockPlate') === 'L2'
+      ? '臺中市\n福興路\nTaichung City\nFuxing Rd.\n59\n之8'
+      : '臺中市\n景賢二路\nTaichung City\nJingxian 2nd Rd.\n北屯區水景里\n15\nBeitun Dist.\nShuijing Vil.',
+  }),
+  nearby: () => ({ address: '臺中市北屯區景賢二路15號', places: ['景賢公園', '北屯國小', '景賢路口'] }),
+  district: () => ({ city: '臺中市', district: '南區' }),
+  // 我的簽名：每人最多 5 個，存第 6 個時刪掉最舊的
+  sigList: (req, me) => ({
+    sigs: S.sigs.filter((x) => x.owner === me.email).sort((a, b) => b.created - a.created)
+      .map((x) => ({ id: x.id, created: x.created, data: x.data })),
+  }),
+  sigSave: (req, me) => {
+    if (!S.sigs.some((x) => x.id === req.id)) S.sigs.push({ id: req.id, owner: me.email, created: Number(req.created) || Date.now(), data: req.data });
+    const mine = S.sigs.filter((x) => x.owner === me.email).sort((a, b) => a.created - b.created);
+    const drop = new Set(mine.slice(0, Math.max(0, mine.length - 5)).map((x) => x.id));
+    S.sigs = S.sigs.filter((x) => !drop.has(x.id));
+    return {};
+  },
+  sigDelete: (req, me) => { S.sigs = S.sigs.filter((x) => !(x.id === req.id && x.owner === me.email)); return {}; },
 };

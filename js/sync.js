@@ -191,7 +191,7 @@ async function uploadLegacy(p, kind, blob) {
 
 const meta = (p) => ({
   clientId: p.id, projectId: p.projectId, location: p.location, date: p.baseName.split('_').pop(),
-  mode: p.mode, item: p.item, phase: p.phase, note: p.note, shotAt: p.shotAt,
+  mode: p.mode, item: p.item, result: p.result, unit: p.unit, signer: p.signer, shotAt: p.shotAt,
 });
 
 async function uploadOne(p) {

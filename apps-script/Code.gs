@@ -1,18 +1,22 @@
 /**
- * 工程小白板 後端（Google Apps Script）
+ * 艾山監造查驗 後端（Google Apps Script）
+ * 以「工程小白板」為範本修改；請建立新的試算表使用，不要貼到工程小白板的試算表。
  * 使用方式請看專案中的 SETUP.md。
  *
  * 試算表分頁：
  *   使用者：Gmail｜姓名｜邀請碼｜管理者｜啟用
  *   專案：  專案ID｜名稱｜資料夾ID｜封存｜建立者｜建立時間｜已刪除
  *   照片：  見 PHOTO_COLS
- * 指令碼屬性：SHEET_ID、ROOT_FOLDER_ID、THUMB_FOLDER_ID、VISION_API_KEY、MAPS_API_KEY、s:<登入憑證>
+ *   簽名：  簽名ID｜Gmail｜檔案ID｜建立時間（每人最多 5 個）
+ * 指令碼屬性：SHEET_ID、ROOT_FOLDER_ID、THUMB_FOLDER_ID、SIG_FOLDER_ID、VISION_API_KEY、MAPS_API_KEY、s:<登入憑證>
  */
 
 const PROPS = PropertiesService.getScriptProperties();
-const SHEETS = { users: '使用者', projects: '專案', photos: '照片' };
-const PHOTO_COLS = ['clientId', '專案ID', '流水號', '地點', '日期', '模式', '施作項目', '階段', '備註', '拍攝者',
+const SHEETS = { users: '使用者', projects: '專案', photos: '照片', sigs: '簽名' };
+const PHOTO_COLS = ['clientId', '專案ID', '流水號', '查驗位置', '日期', '模式', '查驗項目', '查驗結果', '監造單位', '簽名人', '拍攝者',
   '檔名', '檔案ID', '原圖檔名', '原圖ID', '縮圖ID', '建立時間', '狀態', '拍攝時間'];
+const SIG_COLS = ['簽名ID', 'Gmail', '檔案ID', '建立時間'];
+const MAX_SIGS = 5;
 const C = {};
 PHOTO_COLS.forEach(function (h, i) { C[h] = i; });
 const FILE_COL = { main: '檔案ID', original: '原圖ID', thumb: '縮圖ID' };
@@ -34,7 +38,7 @@ function timeMs_(v) {
 
 // ---------- 試算表選單與初始化 ----------
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('工程小白板')
+  SpreadsheetApp.getUi().createMenu('監造查驗')
     .addItem('初始化（第一次使用）', 'setup')
     .addItem('替新同事產生邀請碼', 'generateCodes')
     .addItem('整理舊資料格式（時間、模式改為好讀）', 'tidyOldRows')
@@ -67,14 +71,16 @@ function setup() {
   const users = ensureSheet_(ss, SHEETS.users, ['Gmail', '姓名', '邀請碼', '管理者', '啟用']);
   ensureSheet_(ss, SHEETS.projects, ['專案ID', '名稱', '資料夾ID', '封存', '建立者', '建立時間', '已刪除']);
   ensureSheet_(ss, SHEETS.photos, PHOTO_COLS);
+  ensureSheet_(ss, SHEETS.sigs, SIG_COLS);
   users.getRange('D2:E100').insertCheckboxes();
   if (!PROPS.getProperty('ROOT_FOLDER_ID')) {
-    PROPS.setProperty('ROOT_FOLDER_ID', DriveApp.createFolder('工程小白板照片').getId());
+    PROPS.setProperty('ROOT_FOLDER_ID', DriveApp.createFolder('監造查驗照片').getId());
   }
   const root = DriveApp.getFolderById(PROPS.getProperty('ROOT_FOLDER_ID'));
   if (!PROPS.getProperty('THUMB_FOLDER_ID')) {
     PROPS.setProperty('THUMB_FOLDER_ID', root.createFolder('_縮圖（App 使用，請勿刪除）').getId());
   }
+  sigFolder_();
   ['VISION_API_KEY', 'MAPS_API_KEY'].forEach(function (k) {
     if (PROPS.getProperty(k) == null) PROPS.setProperty(k, '');
   });
@@ -118,7 +124,7 @@ function randomCode_() {
 
 // ---------- 網頁 API ----------
 function doGet() {
-  return json_({ ok: true, service: '工程小白板' });
+  return json_({ ok: true, service: '艾山監造查驗' });
 }
 
 function doPost(e) {
@@ -325,7 +331,7 @@ ACTIONS.register = function (req, me) {
     const v = s.getDataRange().getValues();
     let max = 0;
     for (let i = 1; i < v.length; i++) {
-      if (v[i][C['專案ID']] === p.id && safeName_(v[i][C['地點']]) === loc) max = Math.max(max, Number(v[i][C['流水號']]) || 0);
+      if (v[i][C['專案ID']] === p.id && safeName_(v[i][C['查驗位置']]) === loc) max = Math.max(max, Number(v[i][C['流水號']]) || 0);
     }
     const seq = max + 1;
     const date = String(req.date).replace(/\D/g, '').slice(0, 8);
@@ -336,12 +342,13 @@ ACTIONS.register = function (req, me) {
     row[C['clientId']] = String(req.clientId);
     row[C['專案ID']] = p.id;
     row[C['流水號']] = seq;
-    row[C['地點']] = String(req.location || '');
+    row[C['查驗位置']] = String(req.location || '');
     row[C['日期']] = "'" + date;
     row[C['模式']] = MODE_LABEL[req.mode] || req.mode;
-    row[C['施作項目']] = String(req.item || '');
-    row[C['階段']] = String(req.phase || '');
-    row[C['備註']] = String(req.note || '');
+    row[C['查驗項目']] = String(req.item || '');
+    row[C['查驗結果']] = String(req.result || '');
+    row[C['監造單位']] = String(req.unit || '');
+    row[C['簽名人']] = String(req.signer || '');
     row[C['拍攝者']] = me.email;
     row[C['檔名']] = name;
     row[C['原圖檔名']] = origName;
@@ -471,8 +478,8 @@ ACTIONS.photos = function (req) {
     const author = r[C['拍攝者']];
     out.push({
       id: String(r[C['clientId']]), seq: Number(r[C['流水號']]), name: r[C['檔名']], origName: r[C['原圖檔名']],
-      location: String(r[C['地點']]), mode: modeKey_(r[C['模式']]), item: String(r[C['施作項目']]), phase: String(r[C['階段']]),
-      note: String(r[C['備註']]), author: author, authorName: users[author] ? users[author].name : author,
+      location: String(r[C['查驗位置']]), mode: modeKey_(r[C['模式']]), item: String(r[C['查驗項目']]),
+      result: String(r[C['查驗結果']]), unit: String(r[C['監造單位']]), signer: String(r[C['簽名人']]), author: author, authorName: users[author] ? users[author].name : author,
       shotAt: timeMs_(r[C['拍攝時間']]),
     });
   }
@@ -541,4 +548,95 @@ ACTIONS.nearby = function (req) {
     fail_('地圖服務錯誤：' + (g.error_message || p.error.message));
   }
   return out;
+};
+
+// 用 GPS 查區名（門牌上沒有區名時補上）。回傳縣市與區（鄉鎮市）
+ACTIONS.district = function (req) {
+  const key = PROPS.getProperty('MAPS_API_KEY');
+  if (!key) fail_('管理者尚未設定地圖服務（MAPS_API_KEY）');
+  const g = JSON.parse(UrlFetchApp.fetch('https://maps.googleapis.com/maps/api/geocode/json?language=zh-TW&latlng=' +
+    Number(req.lat) + ',' + Number(req.lng) + '&key=' + key, { muteHttpExceptions: true }).getContentText());
+  if (g.error_message) fail_('地圖服務錯誤：' + g.error_message);
+  let city = '', district = '';
+  (g.results || []).some(function (res) {
+    (res.address_components || []).forEach(function (c) {
+      const n = String(c.long_name || '');
+      if (!city && /[市縣]$/.test(n) && c.types.indexOf('administrative_area_level_1') >= 0) city = n;
+      if (!district && /[區鄉鎮市]$/.test(n) && n !== city &&
+        (c.types.indexOf('administrative_area_level_2') >= 0 || c.types.indexOf('administrative_area_level_3') >= 0)) district = n;
+    });
+    return city && district;
+  });
+  return { city: city, district: district };
+};
+
+// ---------- 我的簽名（每人最多 5 個，存第 6 個時刪掉最舊的） ----------
+function sigFolder_() {
+  let id = PROPS.getProperty('SIG_FOLDER_ID');
+  if (id) { try { DriveApp.getFolderById(id); return id; } catch (e) { /* 被刪掉就重建 */ } }
+  id = DriveApp.getFolderById(PROPS.getProperty('ROOT_FOLDER_ID')).createFolder('_簽名（App 使用，請勿刪除）').getId();
+  PROPS.setProperty('SIG_FOLDER_ID', id);
+  return id;
+}
+
+function sigSheet_() {
+  let s = sheet_(SHEETS.sigs);
+  if (!s) s = ensureSheet_(ss_, SHEETS.sigs, SIG_COLS); // 舊版試算表沒有這個分頁
+  return s;
+}
+
+function mySigs_(email) {
+  const v = sigSheet_().getDataRange().getValues();
+  const out = [];
+  for (let i = 1; i < v.length; i++) {
+    if (String(v[i][1]).toLowerCase() !== email) continue;
+    out.push({ row: i + 1, id: String(v[i][0]), fileId: String(v[i][2]), created: v[i][3] instanceof Date ? v[i][3].getTime() : Number(v[i][3]) || 0 });
+  }
+  return out;
+}
+
+ACTIONS.sigList = function (req, me) {
+  const list = mySigs_(me.email).sort(function (a, b) { return b.created - a.created; });
+  const out = [];
+  list.forEach(function (s) {
+    try { out.push({ id: s.id, created: s.created, data: Utilities.base64Encode(DriveApp.getFileById(s.fileId).getBlob().getBytes()) }); }
+    catch (e) { /* 檔案被刪掉就略過 */ }
+  });
+  return { sigs: out };
+};
+
+ACTIONS.sigSave = function (req, me) {
+  return withLock_(function () {
+    const id = String(req.id || '');
+    if (!id || !req.data) fail_('簽名資料錯誤');
+    const mine = mySigs_(me.email);
+    if (!mine.some(function (s) { return s.id === id; })) {
+      const file = DriveApp.getFolderById(sigFolder_())
+        .createFile(Utilities.newBlob(Utilities.base64Decode(req.data), 'image/png', me.email + '_' + id + '.png'));
+      const created = new Date(Number(req.created) || Date.now());
+      sigSheet_().appendRow([id, me.email, file.getId(), created]);
+      sigSheet_().getRange(sigSheet_().getLastRow(), 4).setNumberFormat(TIME_FORMAT);
+    }
+    // 超過 5 個：刪掉最舊的（由下往上刪列，列號才不會跑掉）
+    const all = mySigs_(me.email).sort(function (a, b) { return a.created - b.created; });
+    all.slice(0, Math.max(0, all.length - MAX_SIGS))
+      .sort(function (a, b) { return b.row - a.row; })
+      .forEach(function (s) {
+        try { DriveApp.getFileById(s.fileId).setTrashed(true); } catch (e) { /* 已不存在 */ }
+        sigSheet_().deleteRow(s.row);
+      });
+    return {};
+  });
+};
+
+ACTIONS.sigDelete = function (req, me) {
+  return withLock_(function () {
+    mySigs_(me.email).filter(function (s) { return s.id === String(req.id); })
+      .sort(function (a, b) { return b.row - a.row; })
+      .forEach(function (s) {
+        try { DriveApp.getFileById(s.fileId).setTrashed(true); } catch (e) { /* 已不存在 */ }
+        sigSheet_().deleteRow(s.row);
+      });
+    return {};
+  });
 };

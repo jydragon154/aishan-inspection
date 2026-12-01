@@ -1,7 +1,7 @@
 import { API_URL } from './config.js';
 import { store } from './util.js';
 
-// 測試用：localStorage 的 wb:mock = true 時改用手機內的模擬雲端
+// 測試用：localStorage 的 ai:mock = true 時改用手機內的模擬雲端
 export const mockOn = () => store.get('mock', false) === true;
 export const cloudOn = () => !!API_URL || mockOn();
 export const session = () => store.get('session', null);

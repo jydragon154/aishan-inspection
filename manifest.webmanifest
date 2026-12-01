@@ -1,12 +1,12 @@
 {
-  "name": "工程小白板",
-  "short_name": "工程小白板",
+  "name": "艾山工程顧問有限公司-監造查驗",
+  "short_name": "艾山監造查驗",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#0e2f3a",
-  "theme_color": "#0e2f3a",
+  "background_color": "#3e2a1e",
+  "theme_color": "#3e2a1e",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
