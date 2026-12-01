@@ -9,6 +9,11 @@ const CITIES = [
 ];
 const CJK = '\\u4e00-\\u9fff';
 const NOT_NAME = /[路街道段巷弄號樓里村鄰市縣\d]/; // 區名不會含這些字
+// 例外：名稱含「里」「路」或為三個字的真實鄉鎮市區（一般規則會判斷錯誤），先比對這份清單
+const SPECIAL_DISTRICTS = [
+  '阿里山鄉', '太麻里鄉', '那瑪夏區', '三地門鄉',
+  '大里區', '萬里區', '埔里鎮', '里港鄉', '路竹區',
+];
 
 const toHalf = (s) => s.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
   .replace(/[－—–]/g, '-');
@@ -34,9 +39,12 @@ export function parseAddress(text) {
 
   // 區名：「區／鄉／鎮」（縣的縣轄市也算）前面兩個字
   const rest = stripCity(all);
+  out.district = SPECIAL_DISTRICTS.find((d) => rest.includes(d)) || '';
   const dRe = new RegExp(`([${CJK}]{2})(區|鄉|鎮${isCounty ? '|市' : ''})`, 'g');
-  for (const mm of rest.matchAll(dRe)) {
-    if (!NOT_NAME.test(mm[1])) { out.district = mm[1] + mm[2]; break; }
+  if (!out.district) {
+    for (const mm of rest.matchAll(dRe)) {
+      if (!NOT_NAME.test(mm[1])) { out.district = mm[1] + mm[2]; break; }
+    }
   }
   const stripAll = (s) => {
     s = stripCity(s);
@@ -51,7 +59,8 @@ export function parseAddress(text) {
     if (mm) { out.road = mm[1]; out.section = mm[2] || ''; break; }
   }
   // 段若在另一行
-  let tail = stripAll(all);
+  // 各行之間保留分隔符號，避免相鄰兩行的數字被接在一起（例如 12345 與 59 變成 1234559）
+  let tail = stripAll(lines.join('|'));
   if (out.road) tail = tail.replace(out.road + out.section, '|');
   if (!out.section) {
     const sm = tail.match(/([一二三四五六七八九十]+|\d+)段/);
