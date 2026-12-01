@@ -22,7 +22,7 @@ const MODE_HINTS = {
 const APP_NAME = '艾山工程顧問有限公司-監造查驗';
 const SHORT_NAME = '艾山監造查驗';
 const STATUS = { pending: '待上傳', uploaded: '已上傳', error: '上傳失敗' };
-const APP_VERSION = 'v1.0'; // 發佈新版時與 sw.js 的 CACHE 一起更新
+const APP_VERSION = 'v1.1'; // 發佈新版時與 sw.js 的 CACHE 一起更新
 const COMPOSITE_MAX = 2560; // 有白板的照片長邊
 const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const state = { manage: false, showArchived: false, urls: [], view: '' };

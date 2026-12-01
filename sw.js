@@ -2,7 +2,7 @@
 // 發佈新版時請把 CACHE 版本號加一。
 // 快取名稱以 ai- 開頭，與同網域的工程小白板（wb-）分開；更新時只清除自己的舊快取。
 const PREFIX = 'ai-';
-const CACHE = PREFIX + 'v1';
+const CACHE = PREFIX + 'v2';
 const ASSETS = [
   './',
   'index.html',
